@@ -10,7 +10,7 @@ Every host in the configuration may hold one of two roles: __server__ or __agent
  ```
 If we using nfs for server role special option can be passed __nfs_on_dedicated_disk__. This will create additional disk for nfs storage share, mount this on __nfs_dir__. When nfs_on_dedicated_disk is true option disk_size eg: "99GiB" will expand only __nfs_dir__. This is for extra security and to keep NFS data on a separate disk. If the environment is destroyed, the disk remains because it is not a system disk.
 
-⚠️ __Warning!__ If you redeploy env and disks at specific name exists, 
+⚠️ __Warning!__ If you redeploy env and disks at specific name exists, it will be automatically attached to the virtual machine, this works only on Ovirt.
 
 ### Example config
 
