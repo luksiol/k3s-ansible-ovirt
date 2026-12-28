@@ -37,7 +37,7 @@ I'm also leaving some important info here for my own so I don't lose it, like ho
 ## How to deploy
 
 ### CI/CD Variables
-These variables should be set in CI/CD. If you use local Makefile, please check directory: deploy-sample-for-makefile. All vars starts with capital letter can be set multiple times.
+These variables should be set in CI/CD. All vars starts with capital letter can be set multiple times.
 [Example all environment variables](docs/Variables.md#example-variables)
 
 
