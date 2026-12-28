@@ -321,21 +321,20 @@ k3s:
   ovirt_csi:                   # Ovirt csi have hardcoded csi.ovirt.org driver name in containers, and doesn't support toplogy/zoning too
     enabled: true              # I leave possiblity to define diffrent storage class for each cluster but DON'T EVEN TRY THIS RIGHT NOW!
     state: present             # But ovirt-plugins is running on nodeselectors topology, so can run two ovirt envs, and add spec to 
+    cluster: env1              # type connection name
     description_controler:     # This is custom small deployment to sync ovirt PVC in Ovirt Virtualization descriptions to identify it
       state: present
       prefix: "K3s {{ k3s.settings.cluster_name }}"
       mode: "description"  # [ description | description_with_labels | labels ]
       interval: "30m"          # For tests
     storage_classes:           # apps which PVC requests to bound specific hosts.
-      - cluster: env1      # type connection name !!!!!!!! ONLY ONE ENV FOR ALL STORAGE_CLASSES
-        name: ovirt-nvme      
+      - name: ovirt-nvme
         domain: v7000-31_nvme
         policy: Retain
         binding: WaitForFirstConsumer
         default: true
         state: present
-      - cluster: env1      # type connection name !!!!!!!! ONLY ONE ENV FOR ALL STORAGE_CLASSES
-        name: ovirt-nvme2
+      - name: ovirt-nvme2
         domain: v7000-31_nvme
         policy: Retain
         binding: WaitForFirstConsumer
@@ -344,10 +343,10 @@ k3s:
   # vmware_csi:
   #   enabled: true
   #   state: present            # TODO
+  #   cluster: env3
   #   storage_classes:           # apps which PVC requests to bound specific hosts.
-  #     - cluster: env3      # type connection name !!!!!!!! ONLY ONE ENV FOR ALL STORAGE_CLASSES
-  #       name: vmware-nvme
-  #       datastore:          #VMware managment of storage is diffrent than in ovirt, is left option for select storage policy or datastore url
+  #     - name: vmware-nvme
+  #       datastore:          #VMware managment of storage is diffrent than in ovirt, if left option for select storage policy or datastore url
   #         #type: policy     #  [ policy | datastoreurl ]
   #         #name: "Own Policy"
   #         type: datastoreurl     #  [ policy | datastoreurl ]
