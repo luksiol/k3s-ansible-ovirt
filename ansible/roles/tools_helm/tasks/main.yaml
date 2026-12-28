@@ -1,0 +1,61 @@
+---
+
+- name: "Set Helm major version"
+  ansible.builtin.set_fact:
+    helm_major_version: "{{ hostvars['localhost']['deploy_profile']['helm_version'].split('.')[0] }}"
+
+
+- name: "Check Helm version"
+  ansible.builtin.command: '/usr/local/bin/helm version --template "{{"{{"}}.Version{{"}}"}}"'
+  register: helm_current_version
+  failed_when: false
+  changed_when: false
+  when: 
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - k3s.helm.state == 'present'
+
+
+- name: "Get Helm installation script"
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-{{ helm_major_version }}"
+    dest: "/tmp/get_helm.sh"
+    mode: "0755"
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - (helm_current_version.stdout | default('') | regex_replace('^v', '') | regex_replace('-.*', '')) != (hostvars['localhost']['deploy_profile']['helm_version'] | regex_replace('^v', '') | regex_replace('-.*', ''))
+    - k3s.helm.state == 'present'
+
+
+- name: "Ensure Helm is installed"
+  ansible.builtin.command: "/tmp/get_helm.sh"
+  environment:
+    DESIRED_VERSION: "v{{ hostvars['localhost']['deploy_profile']['helm_version'] }}"
+    PATH: "/usr/local/bin:/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
+  register: helm_install_output
+  changed_when: "'helm installed into' in helm_install_output.stdout"
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - (helm_current_version.stdout | default('') | regex_replace('^v', '') | regex_replace('-.*', '')) != (hostvars['localhost']['deploy_profile']['helm_version'] | regex_replace('^v', '') | regex_replace('-.*', ''))
+    - k3s.helm.state == 'present'
+
+
+
+- name: Ensure Helm is absent
+  ansible.builtin.file:
+    path: /usr/local/bin/helm
+    state: absent
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == "running"
+    - k3s.helm.state == "absent"
+
+- name: Ensure Helm dirs absent
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "~/.config/helm"
+    - "~/.cache/helm"
+    - "~/.data/helm"
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == "running"
+    - k3s.helm.state == "absent"

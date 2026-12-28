@@ -1,0 +1,92 @@
+# Jedno sprawdzenie postepu; na koncu wola samo siebie, dopoki upload trwa.
+# Wymaga: upload_job, vmdk_path, progress_total_bytes, poll_interval, upload_check, max_checks
+
+- name: Increment check counter
+  ansible.builtin.set_fact:
+    upload_check: "{{ upload_check | int + 1 }}"
+
+- name: Check upload job status
+  ansible.builtin.async_status:
+    jid: "{{ upload_job.ansible_job_id }}"
+  register: job_status
+  ignore_errors: true
+
+- name: Fail if upload job failed
+  ansible.builtin.fail:
+    msg: "Upload failed: {{ job_status.msg | default(job_status) }}"
+  when:
+    - job_status is failed
+    - job_status.finished | default(0) | int == 1
+
+- name: Mark upload as done
+  ansible.builtin.set_fact:
+    upload_done: true
+  when: job_status.finished | default(0) | int == 1
+
+- name: Info upload finished
+  ansible.builtin.debug:
+    msg: "Upload progress: 100 %"
+  when: upload_done
+
+- name: Read local VMDK upload offset from /proc
+  ansible.builtin.command:
+    cmd: "{{ ansible_playbook_python }} -"
+  args:
+    stdin: |
+      import os, glob, json
+
+      target_vmdk = os.path.realpath("{{ vmdk_path }}")
+      max_pos = 0
+
+      for fd_link in glob.glob("/proc/[0-9]*/fd/*"):
+          try:
+              if os.path.realpath(fd_link) == target_vmdk:
+                  parts = fd_link.split("/")
+                  pid, fd = parts[2], parts[4]
+                  with open(f"/proc/{pid}/fdinfo/{fd}") as f:
+                      for line in f:
+                          if line.startswith("pos:"):
+                              pos = int(line.split()[1])
+                              if pos > max_pos:
+                                  max_pos = pos
+          except Exception:
+              pass
+
+      print(json.dumps({"pos": max_pos}))
+  register: proc_offset
+  changed_when: false
+  failed_when: false
+  when: not upload_done
+
+- name: Parse transferred bytes
+  ansible.builtin.set_fact:
+    transferred_bytes: "{{ ((proc_offset.stdout | default('{\"pos\":0}') | from_json).pos) | int }}"
+  when: not upload_done
+
+- name: Debug raw transfer
+  ansible.builtin.debug:
+    var: transferred_bytes
+  when:
+    - not upload_done
+    - progress_debug | bool
+
+- name: Show progress
+  ansible.builtin.debug:
+    msg: >-
+      Upload progress:
+      {{ [((transferred_bytes | int) * 100.0 / (progress_total_bytes | int)) | round(1), 100] | min }} %
+      ({{ (transferred_bytes | int / 1024 / 1024) | round(0) | int }} MiB /
+      {{ (progress_total_bytes | int / 1024 / 1024) | round(0) | int }} MiB,
+      phase: {{ 'transferring' if (transferred_bytes | int) > 0 else 'waiting for transfer' }})
+  when: not upload_done
+
+- name: Wait before next check
+  ansible.builtin.wait_for:
+    timeout: "{{ poll_interval }}"
+  when: not upload_done
+
+- name: Next check
+  ansible.builtin.include_tasks: upload_progress_vmware.yaml
+  when:
+    - not upload_done
+    - upload_check | int < max_checks | int

@@ -1,0 +1,163 @@
+---
+- name: Check config
+  hosts: localhost
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [ always ]
+  tasks:
+
+
+    - name: Check Ha Mode (BGP + Taint)
+      block:
+        - name: Error
+          ansible.builtin.fail:
+            msg: "Don't use bgp on api and workload with taint_control_plane == false - metallb bgp will be conflicted with kube_vip bgp"
+        - name: Abort deploy
+          ansible.builtin.meta: end_play
+      when:
+        - k3s.settings.workload_lb == 'metallb'
+        - k3s.settings.api_ha_mode == 'bgp'
+        - k3s.settings.workload_ha_mode == 'bgp'
+        - not k3s.settings.taint_control_plane | default(false) | bool
+      run_once: true
+
+
+    - name: Check Network Provider and Workload LB
+      block:
+        - name: Error
+          ansible.builtin.fail:
+            msg: "Don't use workload_lb = cilium when network provider is not cilium"
+        - name: Abort deploy
+          ansible.builtin.meta: end_play
+      when:
+        - k3s.settings.workload_lb == 'cilium'
+        - k3s.settings.network_provider | default('flannel') != 'cilium'
+      run_once: true
+
+
+    - name: Check Network Provider and Workload LB Mode
+      block:
+        - name: Error
+          ansible.builtin.fail:
+            msg: "Don't use workload_ha_mode == bgp if workload_lb is not metallb or kubevip"
+        - name: Abort deploy
+          ansible.builtin.meta: end_play
+      when:
+        - k3s.settings.workload_ha_mode == 'bgp'
+        - k3s.settings.workload_lb not in ['metallb', 'kubevip']
+      run_once: true
+
+
+
+    - name: "Test StorageClasses default settings"
+      ansible.builtin.fail:
+        msg: "Only one StorageClass can be set as default"
+      vars:
+        ovirt_sc_list: "{{ k3s.ovirt_csi.storage_classes | default([], true) }}"
+        nfs_sc_list: "{{ k3s.nfs_csi.storage_classes | default([], true) }}"
+        vmware_sc_list: "{{ k3s.vmware_csi.storage_classes | default([], true) }}"
+        all_sc_list: "{{ ovirt_sc_list + nfs_sc_list + vmware_sc_list }}"
+      when: >-
+        (all_sc_list 
+        | selectattr('state', 'defined')
+        | selectattr('state', 'equalto', 'present') 
+        | selectattr('default', 'defined') 
+        | selectattr('default', 'equalto', true) 
+        | list | length) > 1
+
+
+    - name: "Test Flux repos type"
+      ansible.builtin.fail:
+        msg: "Only kind GitRepository is supported right now by ansible"
+      vars:
+        flux_repos: "{{ k3s.flux_operator.repos | default([], true) }}"
+      when: >-
+        (flux_repos 
+        | rejectattr('kind', 'defined') or 
+        (flux_repos 
+        | selectattr('kind', 'defined') 
+        | rejectattr('kind', 'equalto', 'GitRepository') 
+
+        | list | length > 0))
+
+
+
+    - name: Check Ipam Provider
+      block:
+        - name: Error
+          ansible.builtin.fail:
+            msg: "Only phpipam is supported"
+        - name: Abort deploy
+          ansible.builtin.meta: end_play
+      when:
+        - k3s.ipam.provider is defined
+        - k3s.ipam.provider != 'phpipam'
+      run_once: true
+      
+
+    - name: Check required SSH environment variables
+      block:
+        - name: Error - Missing SSH keys
+          ansible.builtin.fail:
+            msg: >-
+              Missing required environment variable(s):
+              {{ 'ansible_ssh_priv_key_BASE64 ' if (lookup('env', 'ansible_ssh_priv_key_BASE64') | length == 0) else '' }}
+              {{ 'ansible_ssh_pub_key_BASE64' if (lookup('env', 'ansible_ssh_pub_key_BASE64') | length == 0) else '' }}
+        - name: Abort deploy
+          ansible.builtin.meta: end_play
+      when:
+        - (lookup('env', 'ansible_ssh_priv_key_BASE64') | length == 0) or
+          (lookup('env', 'ansible_ssh_pub_key_BASE64') | length == 0)
+      run_once: true
+
+
+    - name: Check static network configuration for VMs
+      ansible.builtin.fail:
+        msg: >-
+          VM '{{ item.key }}' uses static IP ({{ item.value.infra.nic_ip_address | default('undefined') }}),
+          but is missing one of required fields: nic_ip_address, nic_gateway, nic_netmask, nic_profile_name, or dns_servers.
+      loop: "{{ k3s.vms | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      when:
+        - not (is_destroy_mode | default(false))
+        - (item.value.infra.state | default('present')) != 'absent'
+        - (item.value.infra.nic_ip_address | default('')) != 'ipam'
+        - >-
+          (item.value.infra.nic_ip_address | default('', true) | length == 0) or
+          (item.value.infra.nic_gateway | default('', true) | length == 0) or
+          (item.value.infra.nic_netmask | default('', true) | length == 0) or
+          (item.value.infra.nic_profile_name | default('', true) | length == 0) or
+          (item.value.infra.dns_servers | default([], true) | length == 0)
+      run_once: true
+
+
+    - name: Error - no server role defined
+      ansible.builtin.fail:
+        msg: "At least one VM in k3s.vms must have k3s.role set to 'server'."
+      when: >
+        (k3s.vms | default({}) | dict2items
+         | selectattr('value.k3s.role', 'defined')
+         | selectattr('value.k3s.role', 'equalto', 'server')
+
+         | list | length) == 0
+
+    # - name: Error - invalid or missing role on VM
+    #   ansible.builtin.fail:
+    #     msg: "All VMs in k3s.vms must have k3s.role set to either 'server' or 'agent'."
+    #   when: >
+    #     (k3s.vms | default({}) | dict2items
+    #      | map(attribute='value.k3s.role', default='')
+    #      | difference(['server', 'agent'])
+    #      | length) > 0
+
+    - name: Error - invalid, missing, or duplicate role on VM
+      ansible.builtin.fail:
+        msg: "All VMs in k3s.vms must have k3s.role set to 'server', 'agent', or 'nfs' (with at most one 'nfs' node)."
+      vars:
+        vm_roles: "{{ k3s.vms | default({}) | dict2items | map(attribute='value.k3s.role', default='') | list }}"
+      when: >
+        (vm_roles | difference(['server', 'agent', 'nfs']) | length > 0) or
+        (vm_roles | select('equalto', 'nfs') | list | length > 1)
+

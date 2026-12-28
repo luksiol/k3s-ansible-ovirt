@@ -1,0 +1,29 @@
+---
+
+
+- name: "Ensure helm repo NFSCSI is {{ k3s.nfs_csi.state }}"
+  kubernetes.core.helm_repository:
+    state: "{{ k3s.nfs_csi.state }}"
+    name: csi-driver-nfs
+    repo_url: "https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts"
+
+
+- name: "Ensure NFSCSI Driver is {{ k3s.nfs_csi.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.nfs_csi.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: csi-driver-nfs
+    chart_ref: csi-driver-nfs/csi-driver-nfs
+    chart_version: "{{ deploy_profile.nfs_csi_chart_version }}"
+    release_namespace: nfs-csi-system
+    values:
+      controller:
+        replicas: 1
+        enableSnapshotter: false
+        runOnControlPlane: true
+      storageClass:
+        create: false # Wyłączamy, bo tworzymy je dynamicznie poniżej
+
+
+
+

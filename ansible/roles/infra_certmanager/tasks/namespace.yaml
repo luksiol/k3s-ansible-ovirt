@@ -1,0 +1,13 @@
+---
+
+- name: "Ensure CertManager namespace is {{ k3s.certmanager.state }}"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ k3s.certmanager.state }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: cert-manager-system
+
+

@@ -1,0 +1,25 @@
+---
+
+
+- name: ExternalDNS Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - records.yaml
+    - external_dns.yaml
+    - secrets.yaml
+    - namespace.yaml
+  when:
+    - k3s.external_dns.state == 'absent'
+
+
+
+- name: ExternalDNS Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - secrets.yaml
+    - external_dns.yaml
+    - records.yaml
+  when:
+    - k3s.external_dns.state == 'present'
+

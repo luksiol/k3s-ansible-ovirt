@@ -1,0 +1,70 @@
+---
+
+- name: Search nfs server builtin
+  ansible.builtin.set_fact:
+    nfs_builtint_host: >-
+      {{
+        hostvars['localhost']['ipam_addresses'][nfs_vm.key]['ip']
+        if (nfs_vm.key is defined and hostvars['localhost']['ipam_addresses'][nfs_vm.key] is defined)
+        else (nfs_vm.value.infra.nic_ip_address | default(''))
+      }}
+    nfs_builtint_dir: >-
+      {{
+        (
+          k3s.vms
+          | dict2items
+          | selectattr('value.k3s.role', 'defined')
+          | selectattr('value.k3s.role', 'equalto', 'nfs')
+          | map(attribute='value.k3s')
+          | first
+          | default({})
+        ).nfs_dir | default('/var/nfs')
+      }}
+  vars:
+    nfs_vm: >-
+      {{
+        k3s.vms
+        | dict2items
+        | selectattr('value.k3s.role', 'defined')
+        | selectattr('value.k3s.role', 'equalto', 'nfs')
+        | first
+        | default({})
+      }}
+
+
+
+- name: "Ensure NFSCSI StorageClasses is required state"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.nfs_csi.state == 'absent' or storageclass.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-nfscsi
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: "{{ storageclass.name }}"
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "{{ 'true' if (storageclass.default | default(false) | bool) == true else 'false' }}"
+      provisioner: nfs.csi.k8s.io
+      allowVolumeExpansion: true
+      reclaimPolicy: "{{ storageclass.policy }}"
+      volumeBindingMode: "{{ storageclass.binding }}"
+      parameters:
+        server: "{{ 'nfs-server-' + storageclass.name + '.nfs-csi-system.svc.cluster.local' if storageclass.type == 'internal' else nfs_builtint_host if storageclass.type == 'builtin' else storageclass.server }}"
+        share: "{{ '/' if storageclass.type == 'internal' else nfs_builtint_dir if storageclass.type == 'builtin' else storageclass.share }}"
+        mountPermissions: "0755"
+      mountOptions:
+        - nfsvers=4.1
+        - rsize=1048576
+        - wsize=1048576
+        - hard
+        - timeo=600
+        - retrans=2
+        - noresvport
+        - noac
+  loop: "{{ k3s.nfs_csi.storage_classes | default([]) }}"
+  loop_control:
+    loop_var: storageclass
+    label: "{{ storageclass.name }} state: {{ storageclass.state }}"

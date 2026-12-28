@@ -1,0 +1,46 @@
+---
+
+
+- name: Reset Vmware Envs
+  ansible.builtin.set_fact:
+    vmware_clusters: []
+
+- name: Get Vmware Envs
+  ansible.builtin.set_fact:
+    vmware_clusters: >-
+      {{
+        vmware_clusters | default({}) | combine({
+          item.key: {
+            'conn': lookup('ansible.builtin.env', 'VMWARE_connection_' ~ item.key) | mandatory
+          }
+        })
+      }}
+  loop: "{{ k3s.vmware.clusters | dict2items }}"
+  loop_control:
+    label: "Cluster: {{ item.key }}"
+
+
+- name: Vmware CSI StorageClass Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - storage_class.yaml
+    - driver.yaml
+    - config.yaml
+    - namespace.yaml
+  when:
+    - k3s.vmware_csi.state == 'absent'
+
+
+- name: Vmware CSI StorageClass Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - config.yaml
+    - driver.yaml
+    - storage_class.yaml
+  when:
+    - k3s.vmware_csi.state == 'present'
+
+
+
+

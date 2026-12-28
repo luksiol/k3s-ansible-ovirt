@@ -1,0 +1,47 @@
+---
+
+
+
+
+- name: "Ensure K9s RPM from GitHub is present on RedHat"
+  ansible.builtin.dnf:
+    name: "https://github.com/derailed/k9s/releases/download/v{{ hostvars['localhost']['deploy_profile']['k9s_version'] }}/k9s_linux_amd64.rpm"
+    state: present
+    disable_gpg_check: true
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - ansible_facts['os_family'] == 'RedHat'
+    - k3s.k9s.state == 'present'
+
+- name: "Ensure K9s DEB from GitHub is present on Ubuntu"
+  ansible.builtin.apt:
+    deb: "https://github.com/derailed/k9s/releases/download/v{{ hostvars['localhost']['deploy_profile']['k9s_version'] }}/k9s_linux_amd64.deb"
+    state: present
+    update_cache: yes
+    cache_valid_time: 86400  # Odświeża cache maksymalnie raz na 24 godziny
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - ansible_facts['os_family'] == 'Debian'
+    - k3s.k9s.state == 'present'
+
+
+
+- name: "Ensure K9s RPM is absent on RedHat"
+  ansible.builtin.dnf:
+    name: k9s
+    state: absent
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - ansible_facts['os_family'] == 'RedHat'
+    - k3s.k9s.state == 'absent'
+
+
+- name: "Ensure K9s DEB is absent on Ubuntu"
+  ansible.builtin.apt:
+    name: k9s
+    state: absent
+    purge: yes  # Opcjonalnie: czyści też pliki konfiguracyjne pakietu przy usuwaniu
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - ansible_facts['os_family'] == 'Debian'
+    - k3s.k9s.state == 'absent'

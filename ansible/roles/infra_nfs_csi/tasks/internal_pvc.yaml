@@ -1,0 +1,27 @@
+---
+
+- name: "Ensure Dedicated PVC for Internal NFS Servers is required state"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.nfs_csi.state == 'absent' or storageclass.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-nfscsi
+    definition:
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: "{{ storageclass.name }}"
+        namespace: nfs-csi-system
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: "{{ omit if (storageclass.storage_class is not defined or storageclass.storage_class == 'default' or storageclass.storage_class | trim == '') else storageclass.storage_class }}"
+        resources:
+          requests:
+            storage: "{{ storageclass.pvc_size }}"
+  loop: "{{ k3s.nfs_csi.storage_classes | default([], true) | selectattr('type', 'defined') | selectattr('type', 'equalto', 'internal') | list }}"
+  loop_control:
+    loop_var: storageclass
+    label: "{{ storageclass.name }} state: {{ storageclass.state }}"
+

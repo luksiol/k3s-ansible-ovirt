@@ -1,0 +1,117 @@
+---
+
+- name: "Create/Destroy ClusterRoleBindings for Flux Operator UI"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else (clusterrole.state | default('present')) }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: "flux-custom-{{ clusterrole.name }}"
+      subjects:
+        - kind: Group
+          name: "{{ clusterrole.role_oidc }}"
+          apiGroup: rbac.authorization.k8s.io
+      roleRef:
+        kind: ClusterRole
+        name: "{{ clusterrole.role_flux }}"
+        apiGroup: rbac.authorization.k8s.io
+  loop: "{{ k3s.flux_operator.auth.auth_providers.oauth2.map | default([]) }}"
+  loop_control:
+    loop_var: clusterrole
+    label: "ClusterRole Flux: {{ clusterrole.name }} state: {{ clusterrole.state | default('present') }}"
+  when: 
+    - k3s.flux_operator.enabled | default(false) | bool
+    - k3s.flux_operator.auth.auth_providers.oauth2.map is defined
+
+
+
+- name: "Create/Destroy Flux Secret Deploy Token / CA for token"
+  kubernetes.core.k8s:
+    state: "{{ required_state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "repo-deploy-{{ fluxrepo.name }}"
+        namespace: flux-system
+      type: Opaque
+      stringData:
+        username: "{{ omit if (required_state == 'absent' or (fluxrepo.auth_type | default('')) != 'token') else lookup('env', 'FLUX_repo_token_' + fluxrepo.name).split(':')[0] }}"
+        password: "{{ omit if (required_state == 'absent' or (fluxrepo.auth_type | default('')) != 'token') else lookup('env', 'FLUX_repo_token_' + fluxrepo.name).split(':')[1] }}"
+        ca.crt: "{{ fluxrepo.ca if (fluxrepo.ca is defined and fluxrepo.ca and fluxrepo.ca | string | lower != 'false') else omit }}"
+  vars:
+    required_state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else (fluxrepo.state | default('present')) }}"
+  loop: "{{ k3s.flux_operator.repos }}"
+  loop_control:
+    loop_var: fluxrepo
+    label: "Repo: {{ fluxrepo.name }} state: {{ required_state }}"
+  # Zadanie uruchamia się dla tokenów LUB dla dowolnego repo, które ma poprawnie zdefiniowane CA
+  when: >
+    (fluxrepo.auth_type is defined and fluxrepo.auth_type == 'token') or
+    (fluxrepo.ca is defined and fluxrepo.ca | string | trim | length > 0 and fluxrepo.ca | string | lower != 'false')
+    
+
+- name: "Create/Destroy Flux Secret Deploy SSH / CA for ssh"
+  kubernetes.core.k8s:
+    state: "{{ required_state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "repo-deploy-{{ fluxrepo.name }}"
+        namespace: flux-system
+      type: Opaque
+      stringData:
+        identity: "{{ omit if (required_state == 'absent' or fluxrepo.auth_type != 'ssh') else (lookup('env', 'FLUX_repo_sshkey_' + fluxrepo.name) | regex_replace('\\\\n', '\n')) }}"
+        known_hosts: "{{ omit if required_state == 'absent' else lookup('env', 'FLUX_repo_sshhost_' + fluxrepo.name) }}"
+        ca.crt: "{{ fluxrepo.ca if (fluxrepo.ca is defined and fluxrepo.ca) else omit }}"
+  vars:
+    required_state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else (fluxrepo.state | default('present')) }}"
+  loop: "{{ k3s.flux_operator.repos }}"
+  loop_control:
+    loop_var: fluxrepo
+    label: "Repo: {{ fluxrepo.name }} state: {{ required_state }}"
+  when:
+    - fluxrepo.auth_type is defined
+    - fluxrepo.auth_type == 'ssh'
+
+
+
+- name: "Ensure Flux SOPS Secret is {{ k3s.flux_operator.state }}"
+  kubernetes.core.k8s:
+    state: "{{ required_state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "sops-age-{{ fluxrepo.name }}"
+        namespace: flux-system
+      type: Opaque
+      stringData:
+        age.agekey: "{{ lookup('env', 'FLUX_repo_sops_' + fluxrepo.name) | string | replace('\\n', '\n') | trim }}"
+  vars:
+    required_state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else ('present' if (fluxrepo.sops | default('absent') == 'present') and (fluxrepo.state | default('present') == 'present') else 'absent') }}"
+  loop: "{{ k3s.flux_operator.repos }}"
+  loop_control:
+    loop_var: fluxrepo
+    label: "Repo: {{ fluxrepo.name }} state: {{ required_state }}"
+  when: (fluxrepo.sops is defined)
+
+

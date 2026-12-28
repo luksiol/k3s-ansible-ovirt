@@ -1,0 +1,52 @@
+---
+
+
+- name: "Check any master is working"
+  ansible.builtin.include_role:
+    name: k3s_get_kubeconfig_and_token
+  vars:
+    allow_fail: true
+    fetch_data: false
+
+
+- name: "Create directory for certs on runner"
+  ansible.builtin.file:
+    path: "{{ playbook_dir }}/files/certs"
+    state: directory
+    mode: '0755'
+  run_once: true
+  when: working_master is not defined
+
+
+- name: "Generate CA and certs on runner (4096-bit, SHA-384)"
+  ansible.builtin.shell: |
+    openssl genrsa -out {{ playbook_dir }}/files/certs/client-ca.key 4096
+    openssl genrsa -out {{ playbook_dir }}/files/certs/server-ca.key 4096
+    openssl genrsa -out {{ playbook_dir }}/files/certs/request-header-ca.key 4096
+    openssl req -x509 -new -nodes -key {{ playbook_dir }}/files/certs/client-ca.key -sha384 -days {{ k3s.settings.ca.custom_ca_expiration_days }} -out {{ playbook_dir }}/files/certs/client-ca.crt -addext keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign -subj '/CN=k3s-client-ca'
+    openssl req -x509 -new -nodes -key {{ playbook_dir }}/files/certs/server-ca.key -sha384 -days {{ k3s.settings.ca.custom_ca_expiration_days }} -out {{ playbook_dir }}/files/certs/server-ca.crt -addext keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign -subj '/CN=k3s-server-ca'
+    openssl req -x509 -new -nodes -key {{ playbook_dir }}/files/certs/request-header-ca.key -sha384 -days {{ k3s.settings.ca.custom_ca_expiration_days }} -out {{ playbook_dir }}/files/certs/request-header-ca.crt -addext keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign -subj '/CN=k3s-request-header-ca'
+  run_once: true
+  when: working_master is not defined
+
+
+- name: "Fetch generated certs and CA from working master to runner"
+  ansible.builtin.fetch:
+    src: "/var/lib/rancher/k3s/server/tls/{{ item }}"
+    dest: "{{ playbook_dir }}/files/certs/{{ item }}"
+    flat: true
+    fail_on_missing: true
+  delegate_to: "{{ working_master | default('localhost') }}"
+  become: true
+  connection: ssh
+  run_once: true
+  changed_when: false
+  loop:
+    - client-ca.crt
+    - client-ca.key
+    - server-ca.crt
+    - server-ca.key
+    - request-header-ca.crt
+    - request-header-ca.key
+  when: working_master is defined
+

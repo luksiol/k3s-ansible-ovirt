@@ -1,0 +1,112 @@
+
+- name: "Extract custom secrets from CI/CD vars"
+  ansible.builtin.set_fact:
+    custom_secrets: >-
+      {{
+        lookup('ansible.builtin.pipe', 'env')
+        .splitlines()
+        | select('match', '^SECRET_ESO_.+=')
+        | map('regex_replace', '=.*$', '')
+        | list
+      }}
+
+- name: "Enxure separate namespace for custom secrets is {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: eso-secrets
+    api_version: v1
+    kind: Namespace
+
+- name: "Ensure custom Secrets from CI/CD vars is {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-eso
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ item | regex_replace('^SECRET_ESO_', '') | lower | replace('_', '-') | replace('.', '-') }}"
+        namespace: "eso-secrets"
+      type: Opaque
+      stringData: "{{ lookup('ansible.builtin.file', lookup('ansible.builtin.env', item)) | b64decode | from_yaml }}"
+  loop: "{{ custom_secrets }}"
+
+
+- name: "Ensure ClusterSecretStore for kubernetes local is {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-eso
+    definition:
+      apiVersion: external-secrets.io/v1
+      kind: ClusterSecretStore
+      metadata:
+        name: "kubernetes-local-store"
+      spec:
+        retrySettings:
+          maxRetries: 5
+          retryInterval: "120s"
+        provider:
+          kubernetes:
+            remoteNamespace: eso-secrets
+            server:
+              url: "https://kubernetes.default.svc"
+              caProvider:
+                type: ConfigMap
+                name: kube-root-ca.crt
+                namespace: eso-system
+                key: ca.crt
+            auth:
+              serviceAccount:
+                name: external-secrets
+                namespace: eso-system
+  when: >
+    (k3s.eso.state == 'present' and k3s.eso.kubernetes_local.state == 'present')
+    or
+    ((k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') and  cstore_crd_check.resources | length > 0)
+
+- name: "Ensure ESO for Custom Secrets from CI/CD vars is {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-eso
+    definition:
+      apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      metadata:
+        name: "kubernetes-local-{{ item.name | regex_replace('^SECRET_ESO_', '') | lower | replace('.', '-') | replace('_', '-') }}"
+        namespace: "{{ item.namespace | default('gateway-system') }}"
+      spec:
+        refreshInterval: "{{ k3s.eso.kubernetes_local.interval | default('5m') }}"
+        secretStoreRef:
+          name: "kubernetes-local-store"
+          kind: ClusterSecretStore
+        target:
+          name: "{{ item.name | regex_replace('^SECRET_ESO_', '') | lower | replace('.', '-') | replace('_', '-') }}-tls-secret"
+          creationPolicy: Owner
+          deletionPolicy: Delete
+          template:
+            engineVersion: v2
+            type: kubernetes.io/tls
+            metadata:
+              annotations:
+                external-secrets.io/validate-tls: "false"
+                reloader.stakater.com/auto: "true"
+        dataFrom:
+          - extract:
+              key: "{{ item.name | lower | replace('.', '-') | replace('_', '-') }}"
+  loop: "{{ k3s.eso.kubernetes_local.secrets }}"
+  when: >
+    (k3s.eso.state == 'present' and k3s.eso.kubernetes_local.state == 'present')
+    or
+    ((k3s.eso.state == 'absent' or k3s.eso.kubernetes_local.state == 'absent') and  esecret_crd_check.resources | length > 0)
+
+

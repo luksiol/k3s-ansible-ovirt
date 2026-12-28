@@ -1,0 +1,141 @@
+---
+
+
+- name: "Ensure Namespace for fluentbit is {{ k3s.fluentbit.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.fluentbit.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: fluentbit-system
+
+- name: "Ensure ServiceAccount for fluentbit is {{ k3s.fluentbit.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.fluentbit.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluentbit
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: fluent-bit
+        namespace: fluentbit-system
+
+- name: "Ensure ClusterRole for read Pods and Namespaces is {{ k3s.fluentbit.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.fluentbit.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluentbit
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: fluent-bit-read
+      rules:
+        - apiGroups: [""]
+          resources: ["namespaces", "pods"]
+          verbs: ["get", "list", "watch"]
+
+- name: "Ensure ClusterRoleBinding with ServiceAccount is {{ k3s.fluentbit.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.fluentbit.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluentbit
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: fluent-bit-read
+      subjects:
+        - kind: ServiceAccount
+          name: fluent-bit
+          namespace: fluentbit-system
+      roleRef:
+        kind: ClusterRole
+        name: fluent-bit-read
+        apiGroup: rbac.authorization.k8s.io
+
+
+- name: "Ensure ConfigMap for fluentbit is {{ k3s.fluentbit.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.fluentbit.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluentbit
+    template: "templates/fluent-bit.yaml.j2"
+
+
+
+- name: "Ensure DaemonSet fluentbit is {{ k3s.fluentbit.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.fluentbit.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluentbit
+    definition:
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: fluent-bit
+        namespace: fluentbit-system
+        labels:
+          k8s-app: fluent-bit-logging
+      spec:
+        selector:
+          matchLabels:
+            name: fluent-bit
+        template:
+          metadata:
+            labels:
+              name: fluent-bit
+            annotations:
+              checksum/config: "{{ lookup('template', '../templates/fluent-bit.yaml.j2') | hash('sha256') }}"
+          spec:
+            serviceAccountName: fluent-bit
+            containers:
+              - name: fluent-bit
+                image: cr.fluentbit.io/fluent/fluent-bit:{{ deploy_profile.fluentbit_version }}
+                imagePullPolicy: IfNotPresent
+                env:
+                  - name: CLUSTER_NODE_IP
+                    valueFrom:
+                      fieldRef:
+                        fieldPath: status.hostIP
+                resources:
+                  limits:
+                    memory: 200Mi
+                  requests:
+                    cpu: 100m
+                    memory: 100Mi
+                volumeMounts:
+                  - name: varlog
+                    mountPath: /var/log
+                  - name: varlibdockercontainers
+                    mountPath: /var/lib/docker/containers
+                    readOnly: true
+                  - name: fluent-bit-config
+                    mountPath: /fluent-bit/etc/
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            volumes:
+              - name: varlog
+                hostPath:
+                  path: /var/log
+              - name: varlibdockercontainers
+                hostPath:
+                  path: /var/lib/docker/containers
+              - name: fluent-bit-config
+                configMap:
+                  name: fluent-bit-config
+
+

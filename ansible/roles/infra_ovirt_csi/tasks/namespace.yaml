@@ -1,0 +1,13 @@
+---
+
+- name: "Ensure Ovirt CSI Namespace is {{ k3s.ovirt_csi.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.ovirt_csi.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: v1
+    kind: Namespace
+    definition:
+      metadata:
+        name: "ovirt-csi-system"
+        annotations:
+          fluentbit.io/exclude: "true"

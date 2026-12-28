@@ -1,0 +1,40 @@
+---
+
+- name: "Ensure Velero volume policy ConfigMap is {{ k3s.velero.state }}"
+  kubernetes.core.k8s:
+    apply: true
+    server_side_apply:
+      field_manager: ansible-velero
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ k3s.velero.state }}"
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: velero-volume-policy
+        namespace: velero-system
+      data:
+        policies.yaml: |
+          version: v1
+          includeExcludePolicy:
+            includedClusterScopedResources:
+              - persistentvolumes
+            includedNamespaceScopedResources:
+              - persistentvolumeclaims
+              - pods
+              - secrets
+              - statefulsets
+              - deployments
+              - configmaps
+              - services
+              - daemonsets
+          volumePolicies:
+            - conditions:
+                csi: {}
+                pvcPhase:
+                  - Bound
+              action:
+                type: fs-backup
+            - conditions: {}
+              action:
+                type: skip

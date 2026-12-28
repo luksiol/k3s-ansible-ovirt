@@ -1,0 +1,32 @@
+---
+
+
+- name: "Reset list VMs for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_env: []
+
+
+- name: "Get VMS for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_env: >-
+      {{
+        k3s.vms | dict2items 
+        | selectattr('value.cluster', 'equalto', 'vmware/' ~ env_name) 
+        | items2dict
+      }}
+
+
+- name: "Prepare custom CA for for cluster: {{ env_name }}"
+  ansible.builtin.copy:
+    content: "{{ k3s.vmware.clusters[env_name].ca }}"
+    dest: "/tmp/vmware_{{ env_name }}-ca.pem"
+    mode: "0600"
+  changed_when: false
+  when: not k3s.vmware.clusters[env_name].insecure
+
+
+
+
+- name: Vmware VMs manage
+  ansible.builtin.include_tasks: vmware_vms.yaml
+  when: vms_env | length > 0

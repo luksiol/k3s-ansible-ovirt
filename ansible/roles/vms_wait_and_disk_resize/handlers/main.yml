@@ -1,0 +1,11 @@
+---
+
+- name: "Reload systemd daemon"
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: "Enable resize service"
+  ansible.builtin.systemd:
+    name: fs-resize.service
+    enabled: true
+  when: k3s.vms_settings.disk_resize.systemd_service_state | default('absent') == 'present'

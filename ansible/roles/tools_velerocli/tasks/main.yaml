@@ -1,0 +1,58 @@
+---
+
+
+
+# - name: Get AppVersion of Velero
+#   delegate_to: localhost
+#   become: false
+#   run_once: true
+#   kubernetes.core.helm_info:
+#     kubeconfig: "{{ kubeconfig_path }}"
+#     release_name: "velero"
+#     release_namespace: "velero-system"
+#   register: helm_release_info
+
+- name: Set Velero appversion
+  ansible.builtin.set_fact:
+    #velero_appversion: "{{ helm_release_info.status.app_version | default ('notinstalled') }}"
+    velero_appversion: "{{ hostvars['localhost']['deploy_profile']['velero']['tag'] }}"
+
+
+- name: "Check VeleroCLI version"
+  ansible.builtin.command: /usr/local/bin/velero version --client-only
+  register: velero_current_version
+  failed_when: false
+  changed_when: false
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - k3s.velerocli.state == 'present'
+    - velero_appversion != 'notinstalled'
+
+
+- name: "Install VeleroCLI"
+  ansible.builtin.unarchive:
+    src: "https://github.com/velero-io/velero/releases/download/v{{ velero_appversion }}/velero-v{{ velero_appversion }}-linux-amd64.tar.gz"
+    dest: /usr/local/bin
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+      - --wildcards
+      - '*/velero'
+    mode: "0755"
+  become: true
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - k3s.velerocli.state == 'present'
+    - ((velero_current_version | default({})).stdout | default('') | regex_search('[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?') | default('', true)) != (velero_appversion | string | replace('v', ''))
+    - velero_appversion != 'notinstalled'
+    
+
+
+- name: "Ensure VeleroCLI is absent"
+  ansible.builtin.file:
+    path: /usr/local/bin/velero
+    state: absent
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - k3s.velerocli.state == 'absent'
+    - velero_appversion != 'notinstalled'

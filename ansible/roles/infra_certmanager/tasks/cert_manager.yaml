@@ -1,0 +1,77 @@
+---
+
+- name: "Ensure CertManager Repo is {{ k3s.certmanager.state }}"
+  kubernetes.core.helm_repository:
+    state: "{{ k3s.certmanager.state }}"
+    name: jetstack
+    repo_url: "https://charts.jetstack.io"
+
+
+- name: "Ensure CertManager is {{ k3s.certmanager.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.certmanager.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: cert-manager
+    chart_ref: jetstack/cert-manager
+    chart_version: "{{ deploy_profile.cert_manager_chart_version }}"
+    release_namespace: cert-manager-system
+    create_namespace: false
+    wait: true
+    values:
+      config:
+        enableGatewayAPI: true
+      crds:
+        enabled: true # Automatycznie wdraża wymagane CRD
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      tolerations:
+        - key: "node-role.kubernetes.io/control-plane"
+          operator: "Exists"
+          effect: "NoSchedule"
+      webhook:
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+        tolerations:
+          - key: "node-role.kubernetes.io/control-plane"
+            operator: "Exists"
+            effect: "NoSchedule"
+      cainjector:
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+        tolerations:
+          - key: "node-role.kubernetes.io/control-plane"
+            operator: "Exists"
+            effect: "NoSchedule"
+      startupapicheck:
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+        tolerations:
+          - key: "node-role.kubernetes.io/control-plane"
+            operator: "Exists"
+            effect: "NoSchedule"
+
+
+
+- name: "Cleanup CertManager CRDs when state is absent"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: "{{ crd }}"
+    state: absent
+  loop:
+    - certificaterequests.cert-manager.io
+    - certificates.cert-manager.io
+    - challenges.acme.cert-manager.io
+    - clusterissuers.cert-manager.io
+    - issuers.cert-manager.io
+    - orders.acme.cert-manager.io
+  loop_control:
+    loop_var: crd
+  when: k3s.certmanager.state == 'absent'
+
+
+
+
+
+
+

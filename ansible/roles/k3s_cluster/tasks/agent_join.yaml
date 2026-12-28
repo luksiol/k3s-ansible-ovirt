@@ -1,0 +1,31 @@
+---
+
+- name: Gather facts only for existsing nodes
+  ansible.builtin.setup:
+
+
+- name: Wait for API VIP working
+  wait_for:
+    host: "{{ k3s_api_ip }}"
+    port: 6443
+    timeout: 60
+  when:
+    - not k3s_installed
+
+
+- name: Create config.yaml for K3s agent
+  ansible.builtin.template:
+    src: templates/k3s_agent_config.yaml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  notify: Restart k3s
+
+
+- name: Join K3S agent
+  ansible.builtin.shell: |
+    INSTALL_K3S_VERSION="{{ hostvars['localhost']['deploy_profile']['k3s_version'] }}" /tmp/get_k3s.sh agent
+  when:
+    - not k3s_installed
+

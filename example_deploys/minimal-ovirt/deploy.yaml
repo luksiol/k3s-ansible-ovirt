@@ -1,0 +1,44 @@
+# This deploy K3s with KubeVIP with permit_root_login
+k3s:
+  profile: "k3s-1.37"
+  settings:
+    cluster_name: "demo"  # Cluster name used in fluentbit and IPAM if using - should be uniqe for IPAM subnet if using
+    api_hostname: "k3s-demo.internal"
+    api_vip: "192.168.230.124"
+    api_ha_mode: 'l2'   # [ bgp | l2 ] if bgp, configure bgp, if other option configure kube_vip with l2, calico BGP dropped so stay with kubevip
+    workload_vip: "192.168.230.125"
+    workload_lb: "kubevip" # [ metallb | kubevip | cilium ] # Calico dropped, metallb/kubevip works with flannel. Metallb and kubevip together can't use bgp when taint control-plane is false, when network_provider is cilium we can use cilium as l2
+    workload_ha_mode: 'l2'   # [ l2 | bgp ] bgp works only with kubevip and metallb
+
+  ovirt:
+    vms_comment: "My K3s {{ k3s.settings.cluster_name }}"  # comment passed to Ovirt when every VM when created
+    clusters:
+      env1:                         # Pass OVIRT_connection_string_env1 to CI/CD vars
+        insecure: true             # use ca or not
+        storage_domain: 'v7000-31_nvme'  #Target storage domain
+        cluster: "Cluster01"
+
+  vms_settings:
+    deploy_timeout: 1500        # How long wait for deploy VMS/clone, not for detach and stop (hardcoded)
+    permit_root_login_ssh: true
+
+
+  vms:
+    k3s-demo01.internal:
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s_ubuntu26"
+        memory: "24GiB"
+        cpu_cores: 8
+        disk_size: '45GiB'
+        nic_name: enp1s0
+        nic_ip_address: "192.168.230.126"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"  #VLAN NAME vnic_profiles in Ovirt
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "server"  #server / agent
+

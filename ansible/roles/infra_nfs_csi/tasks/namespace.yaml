@@ -1,0 +1,14 @@
+---
+
+
+- name: "Ensure Namespace NFSCSI is {{ k3s.nfs_csi.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.nfs_csi.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: v1
+    kind: Namespace
+    definition:
+      metadata:
+        name: nfs-csi-system
+        annotations:
+          fluentbit.io/exclude: "true"

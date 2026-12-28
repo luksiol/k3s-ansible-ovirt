@@ -1,0 +1,123 @@
+---
+
+
+- name: "Add Cilium Helm repo"
+  kubernetes.core.helm_repository:
+    name: cilium
+    repo_url: "https://helm.cilium.io/"
+
+
+
+- name: "Install Cilium via Helm chart"
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: cilium
+    chart_ref: cilium/cilium
+    chart_version: "{{ deploy_profile.cilium.chart_version }}"
+    release_namespace: cilium-system
+    create_namespace: true
+    wait: true
+    timeout: "10m"
+    values:
+      kubeProxyReplacement: true
+      k8sServiceHost: "127.0.0.1"
+      k8sServicePort: 6444
+      ipam:
+        mode: "cluster-pool"
+        operator:
+          clusterPoolIPv4PodCIDRList:
+            - "{{ deploy_profile.cluster_cidr }}"
+          clusterPoolIPv4MaskSize: "{{ deploy_profile.cluster_cidr_node_mask }}"
+      operator:
+        replicas: 1
+      l2announcements:
+        enabled: true
+      externalIPs:
+        enabled: true
+      ingressController:
+        enabled: false
+      gatewayAPI:
+        enabled: false
+
+      hubble:
+        enabled: "{{ k3s.cilium.hubble | default('false') }}"
+        relay:
+          enabled: "{{ k3s.cilium.hubble | default('false')  }}"
+        ui:
+          enabled: "{{ k3s.cilium.hubble | default('false')  }}"
+
+      envoy:
+        enabled: false  # We stay with traefik
+
+
+- name: "Wait for Cilium CRDs"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: ciliumloadbalancerippools.cilium.io
+  register: crd_check
+  until: crd_check.resources | length > 0
+  retries: 12
+  delay: 5
+
+
+- name: Set Workload VIP IP
+  ansible.builtin.set_fact:
+    k3s_workload_ip: "{{ ipam_addresses['workload-' ~ k3s.settings.cluster_name]['ip'] if ipam_addresses['workload-' ~ k3s.settings.cluster_name] is defined else k3s.settings.workload_vip }}"
+
+
+# We can use cilium as L2 LB
+
+- name: "Cilium IP Pool definition"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: "cilium.io/v2"
+      kind: CiliumLoadBalancerIPPool
+      metadata:
+        name: apps-pool
+      spec:
+        blocks:
+          - cidr: "{{ k3s_workload_ip }}/32"
+  when:
+    - k3s.settings.workload_lb == 'cilium'
+
+
+- name: "Cilium L2 Policy"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: "cilium.io/v2alpha1"
+      kind: CiliumL2AnnouncementPolicy
+      metadata:
+        name: apps-l2-policy
+      spec:
+        loadBalancerIPs: true
+        nodeSelector:
+          matchExpressions:
+            - key: custom-role
+              operator: In
+              values:
+                - "worker"
+  when:
+    - k3s.settings.workload_lb == 'cilium'
+
+
+- name: "Cilium install CLI"
+  ansible.builtin.unarchive:
+    src: "https://github.com/cilium/cilium-cli/releases/download/v{{ deploy_profile.cilium.cli_version }}/cilium-linux-amd64.tar.gz"
+    dest: /usr/local/bin/
+    remote_src: true
+    mode: '0755'
+    owner: root
+    group: root
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['server'] }}"
+  connection: ssh
+  become: true
+  when:
+    - k3s['vms'][item]['infra']['state'] != 'absent'
+

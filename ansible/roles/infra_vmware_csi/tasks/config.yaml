@@ -1,0 +1,35 @@
+---
+#    vmware_hostname: "{{ vmware_connection_string | regex_replace('^https?://[^@]+@([^/:]+).*$', '\\1') }}"
+
+
+- name: "Ensure vSphere CSI config Secret is {{ k3s.vmware_csi.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.vmware_csi.state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-vmware-csi
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: vsphere-config-secret
+        namespace: vmware-csi-system
+      type: Opaque
+      stringData:
+        vcenter-ca-bundle.pem: |
+          {{ k3s.vmware.clusters[k3s.vmware_csi.cluster].ca | default('') }}
+
+        csi-vsphere.conf: |
+          [Global]
+          cluster-id = "k3s-{{ k3s.settings.cluster_name }}"
+          ca-file = "/etc/cloud/vcenter-ca-bundle.pem"
+
+          [VirtualCenter "{{ vmware_clusters[k3s.vmware_csi.cluster].conn | regex_replace('^https?://.*@', '') | regex_replace('/.*$', '') }}"]
+          insecure-flag = "{{ k3s.vmware.clusters[k3s.vmware_csi.cluster]['insecure'] | default(false) | bool | string | lower }}"
+          user = "{{ vmware_clusters[k3s.vmware_csi.cluster].conn | regex_replace('^https?://', '') | regex_replace(':.*$', '') | urldecode }}"
+          password = "{{ vmware_clusters[k3s.vmware_csi.cluster].conn | regex_replace('^https?://[^:]+:', '') | regex_replace('@.*$', '') | urldecode }}"
+          port = "443"
+          datacenters = "{{ k3s.vmware.clusters[k3s.vmware_csi.cluster]['datacenter'] }}"
+  no_log: true
+

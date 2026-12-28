@@ -1,0 +1,31 @@
+---
+
+# This is custom small deployment to sync ovirt PVC in Ovirt Virtualization descriptions to identify it
+
+- name: "Ensure OVIRT CSI Description is {{ k3s.ovirt_csi.description_controler.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.ovirt_csi.description_controler.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "ovirt-description-{{ k3s.ovirt_csi.cluster }}"
+    chart_ref: "oci://ghcr.io/luksiol/ovirt-pvc-description/charts/ovirt-pvc-description"
+    chart_version: "{{ deploy_profile.ovirt_csi_pvc_description_chart_version }}"
+    release_namespace: "ovirt-csi-system"
+    create_namespace: false
+    wait: true
+    timeout: "2m"
+    values:
+      deploymentName: "ovirt-pvc-description-{{ k3s.ovirt_csi.cluster }}"
+      env:
+        resyncInterval: "{{ k3s.ovirt_csi.description_controler.interval }}"
+        descriptionPrefix: "{{ k3s.ovirt_csi.description_controler.prefix }}"
+        descriptionMode: "{{ k3s.ovirt_csi.description_controler.mode }}"
+      credentialsSecret:
+        name: "ovirt-csi-creds-{{ k3s.ovirt_csi.cluster }}"
+      caConfigMap:
+        name: "ovirt-csi-ca-{{ k3s.ovirt_csi.cluster }}.crt"
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+

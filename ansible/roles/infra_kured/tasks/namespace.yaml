@@ -1,0 +1,13 @@
+---
+
+- name: "Ensure Kured namespace is {{ k3s.kured.state }}"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ k3s.kured.state }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: kured-system
+
+

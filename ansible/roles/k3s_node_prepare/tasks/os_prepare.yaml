@@ -1,0 +1,373 @@
+---
+
+
+- name: Gather facts on existing nodes
+  ansible.builtin.setup:
+
+- name: "Set timezone {{ k3s.vms_settings.timezone | default('UTC') }}"
+  community.general.timezone:
+    name: "{{ k3s.vms_settings.timezone | default('UTC') }}"
+
+- name: Check whether network interface exists
+  become: true
+  ansible.builtin.stat:
+    path: "/sys/class/net/{{ k3s['vms'][inventory_hostname]['infra']['nic_name'] | default('eth0') }}/address"
+  register: nic_address_file
+
+- name: Fail if network interface does not exist
+  ansible.builtin.fail:
+    msg: "Interface {{ k3s['vms'][inventory_hostname]['infra']['nic_name'] | default('eth0') }} does not exist"
+  when: not nic_address_file.stat.exists
+
+- name: Read MAC address of interface
+  become: true
+  ansible.builtin.command:
+    argv:
+      - cat
+      - "/sys/class/net/{{ k3s['vms'][inventory_hostname]['infra']['nic_name'] | default('eth0') }}/address"
+  register: nic_mac
+  changed_when: false
+
+- name: Pin interface name to its MAC address
+  become: true
+  ansible.builtin.copy:
+    dest: "/etc/systemd/network/10-{{ k3s['vms'][inventory_hostname]['infra']['nic_name'] | default('eth0') }}.link"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Match]
+      MACAddress={{ nic_mac.stdout | trim | lower }}
+
+      [Link]
+      Name={{ k3s['vms'][inventory_hostname]['infra']['nic_name'] | default('eth0') }}
+
+
+- name: Set /etc/hosts
+  ansible.builtin.copy:
+    dest: /etc/hosts
+    owner: root
+    group: root
+    mode: '0644'
+    backup: yes
+    content: |
+      127.0.0.1   localhost localhost.localdomain localhost4 localhost4.localdomain4
+      ::1         localhost localhost.localdomain localhost6 localhost6.localdomain6
+
+      ::1         ip6-localhost ip6-loopback
+      fe00::0     ip6-localnet
+      ff00::0     ip6-mcastprefix
+      ff02::1     ip6-allnodes
+      ff02::2     ip6-allrouters
+      ff02::3     ip6-allhosts
+
+      {% for host in groups['cluster'] %}
+      {% if k3s['vms'][host]['infra']['state'] != 'absent' %}
+      {{ hostvars['localhost']['ipam_addresses'][host]['ip'] if hostvars['localhost']['ipam_addresses'][host] is defined else k3s['vms'][host]['infra']['nic_ip_address'] }} {{ host }}
+      {% endif %}
+      {% endfor %}
+      {% for host in groups['nfs'] | default([]) %}
+      {% if k3s['vms'][host]['infra']['state'] != 'absent' %}
+      {{ hostvars['localhost']['ipam_addresses'][host]['ip'] if hostvars['localhost']['ipam_addresses'][host] is defined else k3s['vms'][host]['infra']['nic_ip_address'] }} {{ host }}
+      {% endif %}
+      {% endfor %}
+
+- name: Disable access time updates for all filesystems
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#][^\s]+\s+[^\s]+\s+[^\s]+\s+)defaults(\s+\d\s+\d)$'
+    replace: '\1defaults,noatime,nodiratime\2'
+  notify: Reboot
+
+
+- name: "Disable rp_filter - this configuration was for cilium tests"
+  ansible.builtin.copy:
+    dest: "/etc/sysctl.d/99-rpfilter.conf"
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      net.ipv4.conf.all.rp_filter = 0
+      net.ipv4.conf.default.rp_filter = 0
+  notify: "Sysctl Reload"
+
+
+- name: Set QEMU guest agent (KVM/QEMU guest) package to install
+  ansible.builtin.set_fact:
+    tools_package: "qemu-guest-agent"
+  when:
+    - ansible_facts['virtualization_role'] == 'guest'
+    - ansible_facts['virtualization_type'] | lower in ['kvm', 'qemu', 'ovirt']
+
+
+- name: Set open-vm-tools (VMware guest) pacakge to install
+  ansible.builtin.set_fact:
+    tools_package: "open-vm-tools"
+  when:
+    - ansible_facts['virtualization_role'] == 'guest'
+    - ansible_facts['virtualization_type'] | lower in ['vmware']
+
+
+- name: Install packages for on Ubuntu family
+  ansible.builtin.apt:
+    name:
+      - tar
+      - git
+      - policycoreutils
+      - cloud-guest-utils
+      - chrony
+      - "{{ tools_package | default(omit) }}"
+    state: present
+    update_cache: yes
+    cache_valid_time: 86400
+    lock_timeout: 300
+  when: ansible_facts['os_family'] == "Debian"
+
+
+- name: Install packages for Oracle Linux
+  ansible.builtin.dnf:
+    name:
+      - tar
+      - git
+      - yum-utils
+      - cloud-utils-growpart
+      - chrony
+      - "{{ tools_package | default(omit) }}"
+  when:
+    - ansible_facts['distribution'] == 'OracleLinux'
+
+- name: Check if xt_nfacct module file exists in current kernel directory
+  ansible.builtin.find:
+    paths: "/lib/modules/{{ ansible_facts['kernel'] }}/kernel/net/netfilter/"
+    patterns: "xt_nfacct.ko*"
+  register: modul_file_check
+  when:
+    - ansible_facts['distribution'] == 'OracleLinux'
+
+- name: If xt_nfacct.ko not exists we cloud image
+  ansible.builtin.set_fact:
+    is_cloud_image: "{{ modul_file_check.matched == 0 }}"
+  when:
+    - ansible_facts['distribution'] == 'OracleLinux'
+
+- name: Install package with xt_nfacct.ko
+  ansible.builtin.dnf:
+    name:
+      - "kernel-uek-modules-extra-{{ ansible_facts['kernel'] | regex_replace('\\.x86_64$', '') }}"
+      - "kernel-uek-modules-extra-netfilter-{{ ansible_facts['kernel'] | regex_replace('\\.x86_64$', '') }}"
+    state: present
+  when:
+    - ansible_facts['distribution'] == 'OracleLinux'
+    - is_cloud_image
+
+
+# From axivo k3s ansible project
+- name: Sysctl config node
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-k3s-node.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      fs.file-max = 1048576
+      fs.inotify.max_user_watches = 262144
+      fs.inotify.max_user_instances = 256
+      kernel.panic = 10
+      kernel.panic_on_oops = 1
+      net.core.bpf_jit_kallsyms = 1
+      net.core.default_qdisc = fq
+      net.core.netdev_max_backlog = 8192
+      net.core.optmem_max = 262144
+      net.core.somaxconn = 8192
+      net.core.rmem_max = 8388608
+      net.core.wmem_max = 8388608
+      net.ipv4.ip_nonlocal_bind = 1
+      net.ipv4.ip_forward = 1
+      net.ipv4.ip_local_port_range = 1024 65535
+      net.ipv4.neigh.default.gc_thresh1 = 4096
+      net.ipv4.neigh.default.gc_thresh2 = 8192
+      net.ipv4.neigh.default.gc_thresh3 = 16384
+      net.ipv4.tcp_congestion_control = bbr
+      net.ipv4.tcp_fin_timeout = 30
+      net.ipv4.tcp_keepalive_time = 600
+      net.ipv4.tcp_keepalive_intvl = 30
+      net.ipv4.tcp_keepalive_probes = 10
+      net.ipv4.tcp_max_syn_backlog = 8192
+      net.ipv4.tcp_rmem = 4096 6291456 8388608
+      net.ipv4.tcp_wmem = 4096 6291456 8388608
+      net.ipv4.tcp_tw_reuse = 1
+      net.ipv6.conf.all.forwarding = 1
+      net.netfilter.nf_conntrack_buckets = 262144
+      net.netfilter.nf_conntrack_max = 262144
+      net.netfilter.nf_conntrack_tcp_timeout_established = 86400
+      vm.dirty_background_ratio = 5
+      vm.dirty_ratio = 10
+      vm.max_map_count = 262144
+      vm.min_free_kbytes = 131072
+      vm.overcommit_memory = 1
+      vm.swappiness = 1
+  notify: "Sysctl Reload"
+
+
+
+- name: Disable swap in fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#\s]+.*?swap.*)$'
+    replace: '# \1'
+  notify: Reboot
+  when: ansible_facts['swaptotal_mb'] > 0
+
+
+
+- name: Disable firewall
+  ansible.builtin.systemd_service:
+    name: "{{ 'firewalld.service' if ansible_facts['os_family'] == 'RedHat' else 'ufw.service' }}"
+    state: stopped
+    enabled: false
+  when: ansible_facts['os_family'] in ['RedHat', 'Debian']
+
+
+- name: Disable Unattended-Upgrades
+  block:
+    - name: Configure 20auto-upgrades
+      ansible.builtin.lineinfile:
+        path: /etc/apt/apt.conf.d/20auto-upgrades
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        create: true
+        mode: '0644'
+      loop:
+        - { name: "Update-Package-Lists", regexp: '(?i)APT::Periodic::Update-Package-Lists', line: 'APT::Periodic::Update-Package-Lists "0";' }
+        - { name: "Unattended-Upgrade", regexp: '(?i)APT::Periodic::Unattended-Upgrade', line: 'APT::Periodic::Unattended-Upgrade "0";' }
+      loop_control:
+        label: "{{ item.name }}"
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Stop and disable unattended-upgrades service
+      ansible.builtin.systemd_service:
+        name: unattended-upgrades
+        state: stopped
+        enabled: false
+  when: ansible_facts['os_family'] == 'Debian'
+
+
+
+- name: Permanently disable SELinux on RHEL family
+  block:
+    - name: Change SELinux status in the configuration file
+      ansible.posix.selinux:
+        policy: targeted
+        state: disabled
+
+    - name: Check current kernel parameters in GRUB
+      ansible.builtin.command: grubby --info=DEFAULT
+      register: grub_config
+      changed_when: false
+
+    - name: Add selinux=0 to kernel parameters if missing
+      ansible.builtin.command: grubby --update-kernel=ALL --args="selinux=0"
+      when: "'selinux=0' not in grub_config.stdout"
+      notify: Reboot
+  when: ansible_facts['os_family'] == 'RedHat'
+
+
+- name: "{{ 'Enable' if (k3s.vms_settings.permit_root_login_ssh | default(false, true) | bool) else 'Disable' }} PermitRootLogin in sshd"
+  ansible.builtin.copy:
+    dest: "/etc/ssh/sshd_config.d/01-permitrootlogin.conf"
+    owner: root
+    group: root
+    mode: '0600'
+    content: |
+      PermitRootLogin {{ 'yes' if k3s.vms_settings.permit_root_login_ssh | default(false, true) | bool else 'no' }}
+  notify: "SSHD Reload"
+
+
+- name: "{{ 'Enable' if (k3s.vms_settings.auto_update.state | default('absent', true)) == 'present' else 'Disable' }} security auto updates via cron"
+  ansible.builtin.cron:
+    name: "Automated security updates"
+    state: "{{ k3s.vms_settings.auto_update.state | default('absent', true) }}"
+    minute: "{{ (k3s.vms_settings.auto_update.cron | default('* * * * *', true)).split(' ')[0] }}"
+    hour: "{{ (k3s.vms_settings.auto_update.cron | default('* * * * *', true)).split(' ')[1] }}"
+    day: "{{ (k3s.vms_settings.auto_update.cron | default('* * * * *', true)).split(' ')[2] }}"
+    month: "{{ (k3s.vms_settings.auto_update.cron | default('* * * * *', true)).split(' ')[3] }}"
+    weekday: "{{ (k3s.vms_settings.auto_update.cron | default('* * * * *', true)).split(' ')[4] }}"
+    user: root
+    job: >-
+      {% if ansible_facts['os_family'] == 'Debian' %}
+      /usr/bin/apt-get update -qq && /usr/bin/unattended-upgrade
+      {% elif ansible_facts['os_family'] == 'RedHat' %}
+      /usr/bin/dnf upgrade --security -y
+      {% endif %}
+
+
+
+- name: Disable systemd-resolved and manage resolv.conf on Debian/Ubuntu
+  block:
+    - name: Stop and disable systemd-resolved service
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: stopped
+        enabled: false
+  when: ansible_facts['os_family'] == 'Debian'
+
+
+- name: Generate static /etc/resolv.conf
+  ansible.builtin.copy:
+    dest: /etc/resolv.conf
+    content: |
+      # Generated by Ansible
+      {% set infra = (k3s['vms'][inventory_hostname]['infra'] | default({})) %}
+      {% set ipam_host = (hostvars['localhost']['ipam_addresses'][inventory_hostname] | default({})) %}
+      {% set effective_dns = infra.dns_servers | default(ipam_host.dns_servers, true) | default(hostvars['localhost']['ipam_dns_servers'], true) | default([], true) %}
+      {% for ip in effective_dns %}
+      nameserver {{ ip }}
+      {% endfor %}
+    mode: '0644'
+    owner: root
+    group: root
+    force: yes
+
+
+- name: Configure chrony on Ubuntu
+  ansible.builtin.template:
+    src: templates/chrony-ubuntu.conf.j2
+    dest: /etc/chrony/chrony.conf
+    owner: root
+    group: root
+    mode: '0644'
+    backup: true
+  when:
+    - ansible_facts['os_family'] == "Debian"
+    - k3s.vms_settings.chrony.manage | default(false) | bool
+  notify: Restart chrony
+
+- name: Configure chrony on RedHat
+  ansible.builtin.template:
+    src: templates/chrony-redhat.conf.j2
+    dest: /etc/chrony.conf
+    owner: root
+    group: root
+    mode: '0644'
+    backup: true
+  when:
+    - ansible_facts['os_family'] == "RedHat"
+    - k3s.vms_settings.chrony.manage | default(false) | bool
+  notify: Restart chrony
+
+
+- name: Enable and start chrony
+  ansible.builtin.service:
+    name: "chronyd"
+    state: started
+    enabled: true
+  when:
+    - k3s.vms_settings.chrony.manage | default(false) | bool
+
+
+- name: Get service k3s/k3s-agent exists
+  ansible.builtin.service_facts:
+
+- name: "Invoke reboot"
+  ansible.builtin.meta: flush_handlers
+

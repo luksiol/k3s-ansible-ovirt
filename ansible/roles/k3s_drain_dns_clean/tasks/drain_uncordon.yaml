@@ -1,0 +1,161 @@
+---
+
+- name: Get nodes from cluster
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: Node
+  register: current_k8s_nodes
+  when: kubeconfig_file.stat.exists
+  ignore_errors: true
+
+
+
+- name: Uncordon nodes if nessesary
+  kubernetes.core.k8s_drain:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ item }}"
+    state: uncordon
+    delete_options:
+      delete_emptydir_data: true
+      ignore_daemonsets: true
+      force: true
+  loop: "{{ groups['cluster'] }}"
+  tags: [ uncordon ]
+  when:
+    - kubeconfig_file.stat.exists
+    - current_k8s_nodes.resources is defined
+    - k3s['vms'][item]['infra']['state'] == 'running'
+    - item in (current_k8s_nodes.resources | map(attribute='metadata.name') | list)
+
+- name: Get nodes information
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: Node
+  register: current_k8s_nodes
+  when: kubeconfig_file.stat.exists
+
+
+- name: Get nodes state ready
+  ansible.builtin.set_fact:
+    node_status_ready: >-
+      {{ node_status_ready | default({}) | combine({
+           item.metadata.name: (
+             item.status.conditions | default([])
+             | selectattr('type', 'equalto', 'Ready')
+             | map(attribute='status')
+             | first | default('Unknown')
+             | string | lower == 'true'
+           )
+         }) }}
+  loop: "{{ current_k8s_nodes.resources }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when: current_k8s_nodes.resources is defined
+
+
+
+- name: Drain nodes with state absent or drain or stopped
+  kubernetes.core.k8s_drain:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ item }}"
+    state: drain
+    delete_options:
+      delete_emptydir_data: true
+      ignore_daemonsets: true
+      force: true
+      terminate_grace_period: 30
+      wait_timeout: 300
+  loop: "{{ groups['cluster'] }}"
+  register: drain_result
+  tags: [ drain, delete ]
+  when:
+    - kubeconfig_file.stat.exists
+    - k3s['vms'][item]['infra']['state'] != 'running'
+    - node_status_ready[item] is defined and node_status_ready[item] == true
+
+
+- name: Wait for pods are evicted
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: Pod
+    field_selectors:
+      - spec.nodeName={{ item.item }}
+  loop: "{{ drain_result.results }}"
+  register: node_pods
+  until: >
+    node_pods.resources 
+    | rejectattr('metadata.ownerReferences', 'defined') 
+    | selectattr('metadata.ownerReferences.0.kind', 'equalto', 'DaemonSet') 
+    | list | length == 0
+  retries: 60
+  delay: 5
+  tags: [ drain, delete ]
+  loop_control:
+    label: "{{ item.result | default ('') }}"
+  when: 
+    - kubeconfig_file.stat.exists
+    - item.result is defined
+    - item.changed
+    - not item.failed | default(false)
+
+
+- name: Check drained node with PVC on Ovirt
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: storage.k8s.io/v1
+    kind: VolumeAttachment
+  register: va_list
+  tags: [ drain, delete ]
+  until: >
+    va_list.resources | 
+    selectattr('spec.nodeName', 'equalto', item) | 
+    list | length == 0
+  retries: 40
+  delay: 15
+  loop: "{{ groups['cluster'] }}"
+  loop_control:
+    label: "{{ item }}"
+  when:
+    - kubeconfig_file.stat.exists
+    - current_k8s_nodes.resources is defined
+    - k3s['vms'][item]['infra']['state'] != 'running'
+    - item in (current_k8s_nodes.resources | map(attribute='metadata.name') | list)
+    - node_status_ready[item] is defined and node_status_ready[item] == true
+
+
+
+
+- name: Set custom-status
+  kubernetes.core.k8s:
+    state: patched
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Node
+      metadata:
+        name: "{{ item }}"
+        labels:
+          custom-status: "{{ k3s['vms'][item]['infra']['state'] }}"
+  loop: "{{ groups['cluster'] }}"
+  when:
+    - kubeconfig_file.stat.exists
+    - node_status_ready[item] is defined
+
+
+
+
+- name: Delete node from kube via API with state absent
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: Node
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ groups['cluster'] }}"
+  tags: [ delete ]
+  when:
+    - kubeconfig_file.stat.exists
+    - current_k8s_nodes.resources is defined
+    - k3s['vms'][item]['infra']['state'] == 'absent'
+    - item in (current_k8s_nodes.resources | map(attribute='metadata.name') | list)
+
+

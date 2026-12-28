@@ -1,0 +1,146 @@
+---
+
+# Changed for Helm repo
+#
+# - name: "Ensure CRDs for System Upgrade Controller is {{ k3s.upgrade_plans.state }}"
+#   kubernetes.core.k8s:
+#     state: "{{ k3s.upgrade_plans.state }}"
+#     kubeconfig: "{{ kubeconfig_path }}"
+#     apply: true
+#     server_side_apply:
+#       field_manager: ansible-system-upgrade
+#     src: "https://github.com/rancher/system-upgrade-controller/releases/download/v{{ deploy_profile.system_upgrade_controller_version }}/crd.yaml"
+#
+# - name: "Ensure  System Upgrade Controller is {{ k3s.upgrade_plans.state }}"
+#   kubernetes.core.k8s:
+#     state: "{{ k3s.upgrade_plans.state }}"
+#     kubeconfig: "{{ kubeconfig_path }}"
+#     apply: true
+#     server_side_apply:
+#       field_manager: ansible-system-upgrade
+#     src: "https://github.com/rancher/system-upgrade-controller/releases/download/v{{ deploy_profile.system_upgrade_controller_version }}/system-upgrade-controller.yaml"
+#
+
+
+- name: "Ensure System Upgrade Controller is {{ k3s.upgrade_plans.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.upgrade_plans.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: system-upgrade-controller
+    chart_ref: "oci://ghcr.io/lexfrei/charts/system-upgrade-controller"
+    chart_version: "{{ deploy_profile.system_upgrade_chart_version }}"
+    release_namespace: upgrade-plans-system
+    create_namespace: false
+    wait: true
+    timeout: 300s
+
+    values:
+      namespace:
+        name: upgrade-plans-system
+        create: false
+      crd:
+        install: true
+
+
+- name: "Get metadata from API"
+  kubernetes.core.k8s_cluster_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+  register: cluster_version_info
+  when:
+    - k3s.upgrade_plans.state == 'present'
+
+- name: "Register actual version K3s"
+  ansible.builtin.set_fact:
+    current_k3s_version: "{{ cluster_version_info.version.server.kubernetes.gitVersion }}"
+  when:
+    - k3s.upgrade_plans.state == 'present'
+
+- name: "Debug K3s version"
+  ansible.builtin.debug:
+    msg: "Actual version: {{ current_k3s_version }} | Requested version: {{ deploy_profile.k3s_version }}"
+  when:
+    - k3s.upgrade_plans.state == 'present'
+
+- name: "Create snapshot etcd if update"
+  ansible.builtin.shell:
+    cmd: "/usr/local/bin/k3s etcd-snapshot save"
+  become: true
+  delegate_to: "{{ working_master }}"
+  connection: ssh
+  when:
+    - k3s.upgrade_plans.state == 'present'
+    - current_k3s_version != deploy_profile.k3s_version
+
+
+- name: "Deploy upgrade plans if processing upgrade"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition: "{{ planitem }}"
+  loop:
+    # 1. PLAN for SERVERS
+    - apiVersion: upgrade.cattle.io/v1
+      kind: Plan
+      metadata:
+        name: server-plan
+        namespace: upgrade-plans-system
+      spec:
+        concurrency: 1 # One by one
+        cordon: true
+        nodeSelector:
+          matchExpressions:
+            - key: node-role.kubernetes.io/control-plane
+              operator: Exists
+        tolerations:
+          - key: node-role.kubernetes.io/control-plane
+            operator: Exists
+            effect: NoSchedule
+        serviceAccountName: system-upgrade
+        upgrade:
+          image: rancher/k3s-upgrade
+        #channel: https://update.k3s.io/v1-release/channels/stable  #default is latest
+        version: "{{ deploy_profile.k3s_version }}"
+    # 2. PLAN FOR AGENTS
+    - apiVersion: upgrade.cattle.io/v1
+      kind: Plan
+      metadata:
+        name: agent-plan
+        namespace: upgrade-plans-system
+      spec:
+        concurrency: 1 # One by one
+        cordon: true
+        nodeSelector:
+          matchExpressions:
+            - key: node-role.kubernetes.io/control-plane
+              operator: DoesNotExist
+        prepare:
+          # Wait for upgrade on servers first
+          args:
+            - prepare
+            - server-plan
+          image: rancher/k3s-upgrade
+        serviceAccountName: system-upgrade
+        upgrade:
+          image: rancher/k3s-upgrade
+        #channel: https://update.k3s.io/v1-release/channels/stable  #default is latest
+        version: "{{ deploy_profile.k3s_version }}"
+  loop_control:
+    label: "{{ planitem.metadata.name }}"
+    loop_var: planitem
+  when:
+    - k3s.upgrade_plans.state == 'present'
+    - current_k3s_version != deploy_profile.k3s_version
+
+
+
+- name: "Cleanup System Upgrade Controller CRDs when state is absent"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: "{{ crd }}"
+    state: absent
+  loop:
+    - plans.upgrade.cattle.io
+  loop_control:
+    loop_var: crd
+  when: k3s.upgrade_plans.state == 'absent'

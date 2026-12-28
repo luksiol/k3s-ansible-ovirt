@@ -1,0 +1,64 @@
+---
+
+# Deploy dedicated disk for nfs server as VMN k3s.role: nfs
+
+
+- name: Search ovirt disk ID in /dev/disk/by-id/
+  ansible.builtin.find:
+    paths: /dev/disk/by-id
+    patterns: "*{{ hostvars['localhost']['nfs_disks'][inventory_hostname] }}"
+    file_type: link
+  register: found_disk
+  when:  hostvars['localhost']['nfs_disks'][inventory_hostname] is defined
+
+- name: Fail if disk not found
+  ansible.builtin.fail:
+    msg: "Ovirt ID disk {{ hostvars['localhost']['nfs_disks'][inventory_hostname] }} not found in /dev/disk/by-id/"
+  when:
+    - hostvars['localhost']['nfs_disks'][inventory_hostname] is defined
+    - found_disk.matched == 0
+
+- name: Create GPT parition in NFS dedicated disk
+  community.general.parted:
+    device: "{{ found_disk.files[0].path }}"
+    number: 1
+    label: gpt
+    state: present
+    part_start: 0%
+    part_end: 100%
+  when: hostvars['localhost']['nfs_disks'][inventory_hostname] is defined
+
+
+- name: Format as ext4 NFS dedicated disk
+  community.general.filesystem:
+    fstype: ext4
+    dev: "{{ found_disk.files[0].path }}-part1"
+  when: hostvars['localhost']['nfs_disks'][inventory_hostname] is defined
+
+
+- name: Get UUID created partition of NFS dedicated disk
+  ansible.builtin.command:
+    cmd: "blkid -s UUID -o value {{ found_disk.files[0].path }}-part1"
+  register: part_uuid
+  changed_when: false
+  when: hostvars['localhost']['nfs_disks'][inventory_hostname] is defined
+
+- name: Make mount point for NFS dedicated disk/partition
+  ansible.posix.mount:
+    path: "{{ k3s['vms'][inventory_hostname]['k3s']['nfs_dir'] | default('/var/nfs') }}"
+    src: "UUID={{ part_uuid.stdout | trim }}"
+    fstype: ext4
+    opts: defaults,noatime,nodiratime,nofail
+    state: mounted
+  register: nfs_mount_result
+  when: hostvars['localhost']['nfs_disks'][inventory_hostname] is defined
+
+- name: Reload systemd daemon after fstab update
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: nfs_mount_result is changed
+
+
+# - name: Przerwij, jeśli brakuje wymaganej zmiennej
+#   ansible.builtin.fail:
+#     msg: "Brak wymaganej zmiennej 'app_env'!"

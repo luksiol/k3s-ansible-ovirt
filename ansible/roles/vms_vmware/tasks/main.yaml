@@ -1,0 +1,36 @@
+---
+
+- name: Get VMware Envs
+  ansible.builtin.set_fact:
+    vmware_clusters: >-
+      {{
+        vmware_clusters | default([]) + [
+          {
+            'name': item.key,
+            'conn': lookup('ansible.builtin.env', 'VMWARE_connection_' ~ item.key) | mandatory,
+          }
+        ]
+      }}
+  loop: "{{ (k3s.vmware.clusters | default({})) | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - k3s.vmware.clusters is defined
+
+- name: "Reset VMs list with changed disks"
+  ansible.builtin.set_fact:
+    vms_vmware_with_changed_disks: []
+
+
+- name: Manage VMs by env list
+  ansible.builtin.include_tasks: vmware_env.yaml
+  vars:
+    vmware_connection_string: "{{ vmware_env['conn'] }}"
+    env_name: "{{ vmware_env['name'] }}"
+  loop: "{{ vmware_clusters | default([]) }}"
+  loop_control:
+    loop_var: "vmware_env"
+    label: "{{ vmware_env.name }}"
+  when:
+    - vmware_clusters is defined
+    - vmware_clusters | length > 0

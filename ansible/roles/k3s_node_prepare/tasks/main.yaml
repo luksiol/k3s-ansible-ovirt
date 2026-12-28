@@ -1,0 +1,44 @@
+---
+
+- name: OS prepare K3s
+  ansible.builtin.include_tasks:
+    file: os_prepare.yaml
+    apply:
+      tags: [ k3s, prepare ]
+  when:
+    - inventory_hostname in groups['cluster']
+    - k3s['vms'][inventory_hostname]['infra']['state']  == 'running' or k3s['vms'][inventory_hostname]['infra']['state']  == 'drained'
+  tags: [ k3s, prepare ]
+
+- name: OS prepare NFS
+  ansible.builtin.include_tasks:
+    file: os_prepare.yaml
+    apply:
+      tags: [ nfs, prepare ]
+  when:
+    - inventory_hostname in groups['nfs']
+    - k3s['vms'][inventory_hostname]['infra']['state']  == 'running' or k3s['vms'][inventory_hostname]['infra']['state']  == 'drained'
+  tags: [ nfs, prepare ]
+
+
+- name: K3s prepare
+  ansible.builtin.include_tasks:
+    file: k3s_prepare.yaml
+    apply:
+      tags: [ k3s, prepare ]
+  when:
+    - inventory_hostname in groups['cluster'] or inventory_hostname in groups['nfs']
+    - k3s['vms'][inventory_hostname]['infra']['state']  == 'running' or k3s['vms'][inventory_hostname]['infra']['state']  == 'drained'
+  tags: [ k3s, prepare ]
+
+
+- name: K3s nfs server
+  ansible.builtin.include_tasks:
+    file: k3s_nfs.yaml
+    apply:
+      tags: [ nfs, prepare ]
+  when:
+    - inventory_hostname in groups['nfs']
+    - k3s['vms'][inventory_hostname]['infra']['state']  == 'running' or k3s['vms'][inventory_hostname]['infra']['state']  == 'drained'
+  tags: [ nfs, prepare ]
+

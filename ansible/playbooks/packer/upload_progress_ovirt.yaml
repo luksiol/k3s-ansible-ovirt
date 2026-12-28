@@ -1,0 +1,79 @@
+# Jedno sprawdzenie postepu; na koncu wola samo siebie, dopoki upload trwa.
+# Wymaga: upload_job, info_file, poll_interval, upload_check, max_checks, ovirt_auth
+
+- name: Increment check counter
+  ansible.builtin.set_fact:
+    upload_check: "{{ upload_check | int + 1 }}"
+
+- name: Check upload job status
+  ansible.builtin.async_status:
+    jid: "{{ upload_job.ansible_job_id }}"
+  register: job_status
+  ignore_errors: true
+
+- name: Fail if upload job failed
+  ansible.builtin.fail:
+    msg: "Upload failed: {{ job_status.msg | default(job_status) }}"
+  when:
+    - job_status is failed
+    - job_status.finished | default(0) | int == 1
+
+- name: Mark upload as done
+  ansible.builtin.set_fact:
+    upload_done: true
+  when: job_status.finished | default(0) | int == 1
+
+- name: Info upload finished
+  ansible.builtin.debug:
+    msg: "Upload progress: 100 %"
+  when: upload_done
+
+- name: Get image transfers
+  ansible.builtin.uri:
+    url: "{{ ansible_facts['ovirt_auth']['url'] }}/imagetransfers"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ ansible_facts['ovirt_auth']['token'] }}"
+      Accept: application/json
+    validate_certs: "{{ not (ovirt_insecure | default(true) | bool) }}"
+    return_content: true
+  register: transfers
+  when: not upload_done
+
+- name: Pick active transfer
+  ansible.builtin.set_fact:
+    active_transfer: >-
+      {{ (transfers.json.image_transfer | default([]))
+         | selectattr('phase', 'equalto', 'transferring')
+         | selectattr('image.id', 'defined')
+         | selectattr('image.id', 'equalto', uploaded_disk_id)
+         | list | first | default({}) }}
+  when: not upload_done
+
+- name: Debug raw transfer
+  ansible.builtin.debug:
+    var: active_transfer
+  when:
+    - not upload_done
+    - progress_debug | bool
+
+- name: Show progress
+  ansible.builtin.debug:
+    msg: >-
+      Upload progress:
+      {{ [((active_transfer.transferred | default(0) | int) * 100.0 / (progress_total_bytes | int)) | round(1), 100] | min }} %
+      ({{ (active_transfer.transferred | default(0) | int / 1024 / 1024) | round(0) | int }} MiB /
+      {{ (progress_total_bytes | int / 1024 / 1024) | round(0) | int }} MiB,
+      phase: {{ active_transfer.phase | default('waiting for transfer') }})
+  when: not upload_done
+
+- name: Wait before next check
+  ansible.builtin.wait_for:
+    timeout: "{{ poll_interval }}"
+  when: not upload_done
+
+- name: Next check
+  ansible.builtin.include_tasks: upload_progress_ovirt.yaml
+  when:
+    - not upload_done
+    - upload_check | int < max_checks | int

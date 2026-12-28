@@ -1,0 +1,77 @@
+---
+
+- name: Set fact destroy or create mode
+  ansible.builtin.set_fact:
+    is_destroy_mode: "{{ 'destroy' in ansible_run_tags }}"
+
+
+- name: "Ensure VMs records in DNS is desired state"
+  community.general.nsupdate:
+    state: "{{ desired_state }}"
+    server: "{{ item.1.0.nameserver.split(':')[0] }}"
+    port: "{{ (item.1.0.nameserver.split(':')[1] | default(53)) | int }}"
+    protocol: tcp
+    key_name: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' ~ item.1.0.rfc2136.tsig_dns) | split(':'))[0] }}"
+    key_secret: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' ~ item.1.0.rfc2136.tsig_dns) | split(':'))[2] }}"
+    key_algorithm: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' ~ item.1.0.rfc2136.tsig_dns) | split(':'))[1] | lower | replace('_', '-') | default('hmac-sha256', true) }}"
+    zone: "{{ item.1.1 }}"
+    record: "{{ item.0.key | regex_replace('\\.' ~ (item.1.1 | regex_escape) ~ '$', '') }}"
+    type: A
+    value: "{{ ip_address }}"
+    ttl: 300
+  loop: >-
+    {{
+      (k3s.vms | dict2items)
+      | product(
+          k3s.external_dns.servers
+          | selectattr('state', 'defined')
+          | selectattr('state', 'equalto', 'present')
+          | selectattr('type', 'defined')
+          | subelements('zones', skip_missing=True)
+        )
+      | list
+    }}
+  vars:
+    desired_state: "{{ 'absent' if (is_destroy_mode or k3s.external_dns.vms_records.state == 'absent' or item.0.value.infra.state == 'absent') else 'present' }}"
+    ip_address: "{{ ipam_addresses[item.0.key]['ip'] if ipam_addresses[item.0.key] is defined else item.0.value.infra.nic_ip_address }}"
+  loop_control:
+    label: "{{ item.0.key }} -> {{ item.1.0.name }} ({{ item.1.1 }} {{ desired_state }})"
+  when:
+    - item.0.key.endswith('.' ~ item.1.1)
+
+- name: Set VIP IP
+  ansible.builtin.set_fact:
+    k3s_api_ip: "{{ ipam_addresses[k3s.settings.api_hostname]['ip'] if ipam_addresses[k3s.settings.api_hostname] is defined else k3s.settings.api_vip }}"
+
+
+
+- name: "Ensure API VIP record ({{ k3s.settings.api_hostname }}) in DNS is {{ desired_state }}"
+  community.general.nsupdate:
+    state: "{{ desired_state }}"
+    server: "{{ item.0.nameserver.split(':')[0] }}"
+    port: "{{ (item.0.nameserver.split(':')[1] | default(53)) | int }}"
+    protocol: tcp
+    key_name: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' ~ item.0.rfc2136.tsig_dns) | split(':'))[0] }}"
+    key_secret: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' ~ item.0.rfc2136.tsig_dns) | split(':'))[2] }}"
+    key_algorithm: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' ~ item.0.rfc2136.tsig_dns) | split(':'))[1] | lower | replace('_', '-') | default('hmac-sha256', true) }}"
+    zone: "{{ item.1 }}"
+    record: "{{ k3s.settings.api_hostname | regex_replace('\\.' ~ (item.1 | regex_escape) ~ '$', '') }}"
+    type: A
+    value: "{{ k3s_api_ip }}"
+    ttl: 300
+  loop: >-
+    {{
+      k3s.external_dns.servers
+      | selectattr('state', 'defined')
+      | selectattr('state', 'equalto', 'present')
+      | selectattr('type', 'defined')
+      | subelements('zones', skip_missing=True)
+      | list
+    }}
+  vars:
+    desired_state: "{{ 'absent' if is_destroy_mode else (k3s.external_dns.vms_records.dns_api_vip if (k3s.external_dns.vms_records.state | default('') == 'present') else 'absent') }}"
+  loop_control:
+    label: "{{ k3s.settings.api_hostname }} -> {{ item.0.name }} ({{ item.1 }} {{ desired_state }})"
+  when:
+    - k3s.settings.api_hostname.endswith('.' ~ item.1)
+  no_log: false

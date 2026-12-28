@@ -1,0 +1,91 @@
+---
+
+- name: Gather facts only for present nodes
+  ansible.builtin.setup:
+
+
+- name: Check again cluster exists and working API
+  ansible.builtin.include_tasks:
+    file: check_cluster_status.yaml
+
+
+- name: Set Local k3s_cluster_exists
+  ansible.builtin.set_fact:
+    k3s_cluster_exists: "{{ hostvars['localhost']['k3s_cluster_exists'] }}"
+
+
+- name: Check if K3s is installed again, because first time we set before cluster-init as we can rejoin first server
+  shell: /usr/local/bin/k3s --version
+  register: k3s_check
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+
+- name: Set fact k3s_installed again, because first time we set before cluster-init as we can rejoin first server
+  set_fact:
+    k3s_installed: "{{ k3s_check.rc == 0 }}"
+
+
+- name: Create audit-policy.yaml if audit enabled
+  ansible.builtin.template:
+    src: ../templates/k3s_audit-policy.yaml.j2
+    dest: /etc/rancher/k3s/audit-policy.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  notify: Restart k3s
+  when:
+    - k3s.settings.audit_enabled | default(false)
+
+- name: Create config.yaml for k3s before server-join
+  ansible.builtin.template:
+    src: ../templates/k3s_server_config.yaml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  vars:
+    is_join_node: true
+  notify: Restart k3s
+
+# If we replace first node we have to join not init, as cluster (etcd) exists, parameters --cluster-init and --server are ignored so
+# we can replace configuration on first node after init too and have one convergent configuration
+# Source: https://docs.k3s.io/datastore/ha-embedded:
+#         If an etcd datastore is found on disk either because that node has either initialized or joined a cluster already, 
+#         the datastore arguments (--cluster-init, --server, --datastore-endpoint, etc) are ignore
+#  when:
+#    - (inventory_hostname != groups['server'][0]) or (k3s_cluster_exists and not k3s_installed)  
+#
+# Checked this by etcdctl
+#
+# /usr/local/bin/etcdctl \
+#  --endpoints=https://127.0.0.1:2379 \
+#  --cacert=/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt \
+#  --cert=/var/lib/rancher/k3s/server/tls/etcd/client.crt \
+#  --key=/var/lib/rancher/k3s/server/tls/etcd/client.key \
+#  member list -w table
+# ┌──────────────────┬─────────┬──────────────────────────────┬──────────────────────────────┬──────────────────────────────┬────────────┐
+# │        ID        │ STATUS  │             NAME             │          PEER ADDRS          │         CLIENT ADDRS         │ IS LEARNER │
+# ├──────────────────┼─────────┼──────────────────────────────┼──────────────────────────────┼──────────────────────────────┼────────────┤
+# │ 23ae0cc067f55155 │ started │ k3s-demo01.internal-c83e62fd │ https://192.168.230.124:2380 │ https://192.168.230.124:2379 │      false │
+# │ 8e1322e9c93ee34b │ started │ k3s-demo02.internal-97c3d66e │ https://192.168.230.125:2380 │ https://192.168.230.125:2379 │      false │
+# │ ef0e3cfecb32600f │ started │ k3s-demo03.internal-8bd9b9eb │ https://192.168.230.126:2380 │ https://192.168.230.126:2379 │      false │
+# └──────────────────┴─────────┴──────────────────────────────┴──────────────────────────────┴──────────────────────────────┴────────────┘
+#
+
+
+
+
+- name: Run K3s server join
+  ansible.builtin.shell: |
+    INSTALL_K3S_VERSION="{{ hostvars['localhost']['deploy_profile']['k3s_version'] }}" /tmp/get_k3s.sh server
+  when:
+    - (inventory_hostname != groups['server'][0]) or k3s_cluster_exists
+    - not k3s_installed
+  notify: Wait for 6443 port working
+
+
+- name: "Restart services"
+  ansible.builtin.meta: flush_handlers
+

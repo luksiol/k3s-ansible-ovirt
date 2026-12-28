@@ -1,0 +1,68 @@
+
+name: Build and Push Docker Image
+
+on:
+  push:
+    tags:
+      - '*'
+
+env:
+  DOCKER_VERSION: "29.9.3"
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker
+        uses: docker/setup-docker-action@v4
+        with:
+          version: ${{ env.DOCKER_VERSION }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Read image.env
+        id: image-env
+        run: |
+          echo "ANSIBLE_EE_IMAGE=$(grep '^ANSIBLE_EE_IMAGE=' image.env | cut -d '=' -f2-)" >> "$GITHUB_ENV"
+          echo "PACKER_IMAGE=$(grep '^PACKER_IMAGE=' image.env | cut -d '=' -f2-)" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=tag
+
+      - name: Build and Push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            ANSIBLE_EE_IMAGE=${{ env.ANSIBLE_EE_IMAGE }}
+            PACKER_IMAGE=${{ env.PACKER_IMAGE }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+

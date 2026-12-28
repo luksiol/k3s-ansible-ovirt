@@ -1,0 +1,29 @@
+---
+
+
+- name: Check if fs-resize-service-invoked log exists
+  ansible.builtin.stat:
+    path: /var/log/fs-resize-service-invoked
+  register: fs_resize_service_log
+
+- name: "Run resize online disk for node (only for VMs with changed disks or first deploy)"
+  ansible.builtin.command:
+    cmd: "/usr/local/sbin/fs_resize.sh {{ k3s.vms_settings.disk_resize.filesystem | default('/var') | trim }}"
+  when:
+    - k3s['vms'][inventory_hostname]['k3s']['role'] != 'nfs'
+    - not fs_resize_service_log.stat.exists or
+      inventory_hostname in hostvars['localhost']['vms_ovirt_with_changed_disks'] | default([]) or
+      inventory_hostname in hostvars['localhost']['vms_vmware_with_changed_disks'] | default([])
+
+- name: "Run resize online for dedicated NFS disk (only for NFS VMs with changed disks or first deploy)"
+  ansible.builtin.command:
+    cmd: "/usr/local/sbin/fs_resize.sh {{ k3s['vms'][inventory_hostname]['k3s']['nfs_dir'] | default('/var/nfs') | trim }}"
+  when:
+    - k3s['vms'][inventory_hostname]['k3s']['role'] == 'nfs'
+    - k3s['vms'][inventory_hostname]['k3s']['nfs_on_dedicated_disk'] | default(true) | bool
+    - not fs_resize_service_log.stat.exists or
+      inventory_hostname in hostvars['localhost']['vms_ovirt_with_changed_disks'] | default([]) or
+      inventory_hostname in hostvars['localhost']['vms_vmware_with_changed_disks'] | default([])
+
+
+

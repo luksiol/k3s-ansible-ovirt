@@ -1,0 +1,65 @@
+---
+
+- name: Gather facts on existing nodes
+  ansible.builtin.setup:
+
+- name: Install growpart for Ubuntu family
+  ansible.builtin.apt:
+    name:
+      - cloud-guest-utils
+    state: present
+    update_cache: yes
+    cache_valid_time: 86400
+    lock_timeout: 300
+  when: ansible_facts['os_family'] == "Debian"
+
+
+- name: Install growpart for RedHat
+  ansible.builtin.dnf:
+    name:
+      - cloud-utils-growpart
+  when:
+    - ansible_facts['os_family'] == 'RedHat'
+
+
+
+- name: Deploy fs_resize script
+  ansible.builtin.copy:
+    src: ../files/fs_resize.sh
+    dest: /usr/local/sbin/fs_resize.sh
+    owner: root
+    group: root
+    mode: "0744"
+
+
+- name: "Ensure systemd unit is absent"
+  ansible.builtin.file:
+    path: /etc/systemd/system/fs-resize.service
+    state: absent
+  when: k3s.vms_settings.disk_resize.systemd_service_state | default('absent') == 'absent'
+  notify: "Reload systemd daemon"
+
+
+- name: Install systemd unit for root FS resize
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/fs-resize.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Grow root filesystem to fill the disk
+      After=local-fs.target lvm2-monitor.service
+      ConditionPathExists=/usr/local/sbin/fs_resize.sh
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/fs_resize.sh {{ k3s.vms_settings.disk_resize.filesystem | default('/var') | trim }}
+
+      [Install]
+      WantedBy=multi-user.target
+  when: k3s.vms_settings.disk_resize.systemd_service_state | default('absent') == 'present'
+  notify:
+    - "Reload systemd daemon"
+    - "Enable resize service"

@@ -1,0 +1,25 @@
+---
+
+
+- name: Velero Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - velero.yaml
+    - backupsecret.yaml
+    - policy.yaml
+    - namespace.yaml
+  when:
+    - k3s.velero.state == 'absent'
+
+
+
+- name: Velero Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - policy.yaml
+    - backupsecret.yaml
+    - velero.yaml
+  when:
+    - k3s.velero.state == 'present'
+

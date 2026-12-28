@@ -1,0 +1,44 @@
+---
+
+
+- name: "Check FluxOperator CRDs exist"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: "{{ item }}"
+  loop:
+    - fluxinstances.fluxcd.controlplane.io
+    - gitrepositories.source.toolkit.fluxcd.io
+    - kustomizations.kustomize.toolkit.fluxcd.io
+  register: flux_crds_check
+  check_mode: false
+
+
+- name: "Set facts for CRD existence"
+  ansible.builtin.set_fact:
+    fluxinstance_crd_exists: "{{ (flux_crds_check.results | selectattr('item', 'equalto', 'fluxinstances.fluxcd.controlplane.io') | first).resources | length > 0 }}"
+    gitrepo_crd_exists: "{{ (flux_crds_check.results | selectattr('item', 'equalto', 'gitrepositories.source.toolkit.fluxcd.io') | first).resources | length > 0 }}"
+    kustomization_crd_exists: "{{ (flux_crds_check.results | selectattr('item', 'equalto', 'kustomizations.kustomize.toolkit.fluxcd.io') | first).resources | length > 0 }}"
+
+
+- name: Flux Operator Config Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - flux_sync.yaml
+    - flux_instance.yaml
+    - flux_config.yaml
+    - flux_operator.yaml
+  when:
+    - k3s.flux_operator.state == 'absent'
+
+
+- name: Flux Operator Config Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - flux_operator.yaml
+    - flux_config.yaml
+    - flux_instance.yaml
+    - flux_sync.yaml
+  when:
+    - k3s.flux_operator.state == 'present'
+

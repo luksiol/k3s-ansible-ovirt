@@ -1,0 +1,42 @@
+---
+
+- name: "Ensure Kured is {{ k3s.kured.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.kured.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: kured
+    chart_ref: "oci://ghcr.io/kubereboot/charts/kured"
+    chart_version: "{{ deploy_profile.kured_chart_version }}"
+    release_namespace: kured-system
+    create_namespace: false
+    wait: true
+    values:
+      updateStrategy: RollingUpdate
+      maxUnavailable: 100%
+      tolerations:
+        - key: "node-role.kubernetes.io/control-plane"
+          operator: "Exists"
+          effect: "NoSchedule"
+      configuration:
+        useRebootSentinelHostPath: false
+        rebootDays: "{{ k3s.kured.rebootDays }}"
+        startTime: "{{ k3s.kured.startTime }}"
+        endTime: "{{ k3s.kured.endTime }}"
+        timeZone: "{{ k3s.kured.timeZone }}"
+        period: "{{ k3s.kured.period }}"
+        gracePeriod: "{{ k3s.kured.gracePeriod }}"
+        drainTimeout: "{{ k3s.kured.drainTimeout }}"
+        notifyUrl: "{{ k3s.kured.notifyUrl if (k3s.kured.notifyUrl is defined and k3s.kured.notifyUrl | string != '') else omit }}"
+        rebootDelay: "{{ k3s.kured.rebootDelay }}"
+        preRebootNodeLabels:
+          - custom-status=drained
+        postRebootNodeLabels:
+          - custom-status=running
+        rebootSentinelCommand: >-
+          /bin/sh -c '
+          if [ -f /var/run/reboot-required ]; then exit 0; fi;
+          if ! command -v dnf >/dev/null 2>&1; then exit 1; fi;
+          dnf needs-restarting -r >/dev/null 2>&1;
+          rc=$?;
+          [ "$rc" -eq 1 ]
+          '

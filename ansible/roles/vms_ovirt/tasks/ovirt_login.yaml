@@ -1,0 +1,20 @@
+---
+
+- name: "Generate ca Ovirt pem for cluster {{ env_name }}"
+  ansible.builtin.copy:
+    content: "{{ k3s.ovirt.clusters[env_name]['ca'] }}"
+    dest: "/tmp/ovirt_ca_{{ env_name }}.pem"
+    mode: '0644'
+  when: k3s.ovirt.clusters[env_name]['ca'] is defined and k3s.ovirt.clusters[env_name]['ca'] != false and k3s.ovirt.clusters[env_name]['ca'] | length > 0
+  changed_when: false
+
+
+
+- name: "Login to Ovirt via CI/CD credentials in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_auth:
+    url: "{{ ovirt_connection_string | regex_replace('^(https?://)[^@]+@(.*)$', '\\1\\2') }}"
+    username: "{{ ovirt_connection_string | regex_search('https?://([^:]+):', '\\1') | first | urldecode }}"
+    password: "{{ ovirt_connection_string | regex_search('https?://[^:]+:([^@]+)@', '\\1') | first | urldecode }}"
+    ca_file: "{{ (k3s.ovirt.clusters[env_name]['ca'] is defined and k3s.ovirt.clusters[env_name]['ca'] != false) | ternary('/tmp/ovirt_ca_'+env_name+'.pem', omit) }}"
+    insecure: "{{ k3s.ovirt.clusters[env_name]['insecure'] | default(false) | bool }}"
+

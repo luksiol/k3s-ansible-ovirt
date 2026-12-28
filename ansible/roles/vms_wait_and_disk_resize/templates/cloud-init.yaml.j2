@@ -1,0 +1,88 @@
+{% if item.value.cluster.startswith('vmware/') %}
+#cloud-config
+{% endif %}
+{% set root_vm_env = lookup('env', 'vm_root') | default('', true) | trim %}
+{% set root_parts = root_vm_env.split(':') %}
+{% set root_pass_b64 = root_parts[0] | trim if root_parts | length >= 1 else '' %}
+{% set root_ssh_key_b64 = root_parts[1] | trim if root_parts | length >= 2 else '' %}
+hostname: {{ item.key }}
+fqdn: {{ item.key }}
+package_update: {{ k3s.vms_settings.update_on_create | default('false')  }}
+package_upgrade: {{ k3s.vms_settings.update_on_create | default('false')  }}
+prefer_fqdn_over_hostname: true
+preserve_hostname: true
+manage_etc_hosts: false
+disable_root: {{ not ( k3s.vms_settings.permit_root_login_ssh | default('false') ) }}
+{% if root_ssh_key_b64 | default('') | trim != '' %}
+ssh_authorized_keys:
+ - "{{ root_ssh_key_b64 | default('') | b64decode | trim }}"
+{% endif %}
+ssh_deletekeys: true
+users:
+  - name: ansible
+    lock_passwd: true
+    gecos: Ansible
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - "{{ lookup('env', 'ansible_ssh_pub_key_BASE64') | b64decode | trim }}"
+{% set user_vm_env = lookup('env', 'vm_user') | default('', true) | trim %}
+{% set user_parts = user_vm_env.split(':') %}
+{% if user_parts | length >= 1 and user_parts[0] | trim != '' %}
+{% set user_exists = true %}
+{% set user = user_parts[0] | trim %}
+{% set pass_b64 = user_parts[1] | trim if user_parts | length >= 2 else '' %}
+{% set ssh_key_b64 = user_parts[2] | trim if user_parts | length >= 3 else '' %}
+  - name: "{{ user }}"
+    lock_passwd: {{ 'false' if pass_b64 != '' else 'true' }}
+    gecos: "{{ user }}"
+    shell: /bin/bash
+{% if ssh_key_b64 != '' %}
+    ssh_authorized_keys:
+      - "{{ ssh_key_b64 | b64decode | trim }}"
+{% endif %}
+{% endif %}
+ssh_pwauth: true
+write_files:
+  - path: /etc/hostname
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{ item.key }}
+  - path: /etc/NetworkManager/conf.d/99-custom-dns.conf
+    content: |
+      [main]
+      dns=none
+  - path: /etc/resolv.conf
+    content: |
+{% set effective_dns = item.value.infra.dns_servers | default((ipam_addresses[item.key] | default({})).dns_servers, true) | default([], true) %}
+{% for ip in effective_dns %}
+      nameserver {{ ip }}
+{% endfor %}
+growpart:
+  devices: [/]
+  ignore_growroot_disabled: false
+  mode: auto
+{% if root_pass_b64 | trim != '' %}
+chpasswd:
+  expire: false
+  users:
+    - {name: root, password: {{ root_pass_b64 | b64decode | trim }} }
+{% endif %}
+runcmd:
+  - hostnamectl set-hostname {{ item.key }}
+  - /tmp/resize-root.sh
+  - rm /tmp/resize-root.sh
+{% if user_exists is defined and user_exists is true %}
+  - |
+    if [ -f /etc/debian_version ]; then
+      usermod -aG sudo {{ user | trim }}
+    elif [ -f /etc/redhat-release ]; then
+      usermod -aG wheel {{ user | trim }}
+    fi
+{% endif %}
+{% if k3s.vms_settings.permit_root_login_ssh | default('false') %}
+  - echo "PermitRootLogin yes" > /etc/ssh/sshd_config.d/01-permitrootlogin.conf
+  - chmod 600 /etc/ssh/sshd_config.d/01-permitrootlogin.conf
+{% endif %}
+  - systemctl restart sshd

@@ -1,0 +1,488 @@
+---
+
+- name: Set fact destroy or create mode
+  ansible.builtin.set_fact:
+    is_destroy_mode: "{{ 'destroy' in ansible_run_tags }}"
+
+
+
+
+- name: "Gather facts about all virtual machines in oVirt cluster: {{ env_name }}"
+  ovirt.ovirt.ovirt_vm_info:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    pattern: name="{{ item.key }}"
+    follow: [ disk_attachments ]
+  register: vms_list
+  loop_control:
+    label: "{{ item.key }}"
+  loop: "{{ vms_env | dict2items }}"
+
+
+- name: "Set fact VM exists and status for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vm_exists: "{{ vm_exists | default({}) | combine({ item.item.key: (item.ovirt_vms | length > 0) }) }}"
+    vm_status: "{{ vm_status | default({}) | combine({ item.item.key: (item.ovirt_vms[0].status if item.ovirt_vms | length > 0 else '') }) }}"
+  loop: "{{ vms_list.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+
+
+
+
+
+#######################################################################################
+#  Stop VM before remove and detach disks for sure
+########################################################################################
+
+#
+#  We want speed up by async, but async always return changed, so separate steps and tests wew made.
+#  If set absent for VM, we are here after drain step. So we try stop VM gracefully and detach all
+#  no OS disks for sure to do not lose pvc. 
+#
+
+- name: "Reset list attached disks for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_disks: {}
+
+
+- name: "Get disks attached to VMs in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_disks: >-
+      {{
+        vms_disks | default({})
+        | combine({
+            item.key: (
+              vms_list.results
+              | selectattr('item.key', 'equalto', item.key)
+              | map(attribute='ovirt_vms')
+              | flatten
+              | map(attribute='disk_attachments')
+              | flatten
+              | map('json_query', '{disk_id: disk.id, bootable: bootable}')
+              | list
+            )
+          })
+      }}
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: >
+    ( is_destroy_mode ) 
+    or
+    ( (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0 )
+
+
+- name: "Reset list all disks ids in cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    all_disk_ids: []
+
+
+- name: "Collect all disk ids in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    all_disk_ids: >-
+      {{ vms_disks.values() | flatten | map(attribute='disk_id') | unique | list }}
+  when: >
+    ( is_destroy_mode ) 
+    or
+    ( (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0 )
+
+- name: "Get disks info in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_disk_info:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    pattern: "{{ all_disk_ids | map('regex_replace', '^(.*)$', 'id=\\1') | join(' or ') }}"
+  register: disks_info
+  when: >
+    ( is_destroy_mode )
+    or 
+    ( (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0 )
+
+
+- name: "Reset list disk id map in cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    disk_names: []
+
+
+- name: "Build disk id -> name map in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    disk_names: >-
+      {{
+        dict(
+          disks_info.ovirt_disks | map(attribute='id')
+          | zip(disks_info.ovirt_disks | map(attribute='name'))
+        )
+      }}
+  when: >
+    ( is_destroy_mode )
+    or
+    ( (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0 )
+
+
+
+- name: "Stop VMs before delete in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_vm:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    name: "{{ item.key }}"
+    state: stopped
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Set stopped {{ item.key }}"
+  async: 2200
+  poll: 0
+  register: vm_jobs_stop
+  when:
+    - vm_exists[item.key]
+    - is_destroy_mode or (item.value.infra.state == 'absent')
+
+
+- name: "Wait for VMs were stopped in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: job_stop_result
+  until: job_stop_result.finished
+  delay: 20
+  retries: "{{ ((k3s['vms_settings']['deploy_timeout'] | default(1500, true) | int) / 20) | int }}"
+  loop: "{{ vm_jobs_stop.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - vm_jobs_stop is defined
+    - vm_jobs_stop.results is defined
+    - item.ansible_job_id is defined
+
+
+- name: "Detach non-bootable disks from stopped/absent VMs in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_disk:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    id: "{{ item.1.disk_id }}"
+    vm_name: "{{ item.0.key }}"
+    state: detached
+  loop: "{{ vms_disks | dict2items | subelements('value') }}"
+  loop_control:
+    label: "{{ item.0.key }} -> {{ disk_names[item.1.disk_id] | default(item.1.disk_id) }}"
+  when: >
+    ( is_destroy_mode and not item.1.bootable )
+    or
+    ( vm_exists[item.0.key] and vms_env[item.0.key].infra.state == 'absent' and not item.1.bootable )
+  async: 600
+  poll: 0
+  register: async_detach_jobs
+
+- name: "Wait for detaching disks in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  loop: "{{ async_detach_jobs.results | selectattr('ansible_job_id', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.0.key }} -> {{ disk_names[item.item.1.disk_id] | default(item.item.1.disk_id) }}"
+  register: async_detach_results
+  until: async_detach_results.finished
+  retries: 50
+  delay: 10
+  when:
+    - async_detach_jobs is defined
+    - async_detach_jobs.results is defined
+    - item.ansible_job_id is defined
+
+
+
+
+
+#######################################################################################
+#  Create / Destroy VMs
+########################################################################################
+
+- name: "{{ is_destroy_mode | ternary('Destroy', 'Create/Destroy/Stop and configure') }} VMs in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_vm:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    name: "{{ item.key }}"
+    state: >-
+      {{
+        is_destroy_mode | ternary('absent', item.value.infra.state | default('present') | regex_replace('^running$', 'present') | regex_replace('^drained$', 'present') )
+      }}
+    clone: "{{ k3s.ovirt.clusters[env_name]['clone'] | default(true) }}"
+    template: "{{ item.value.infra.template_name }}"
+    cluster: "{{ k3s.ovirt.clusters[env_name]['cluster'] }}"
+    memory: "{{ item.value.infra.memory }}"
+    memory_guaranteed: "{{ item.value.infra.memory }}"
+    #memory_max: "{{ item.value.infra.maximum_memory }}"
+    cpu_cores: 1
+    cpu_sockets: "{{ item.value.infra.cpu_cores | int }}"
+    cpu_threads: 1
+    disk_format: "{{ k3s.ovirt.clusters[env_name]['disk_format'] | default('cow') }}"
+    storage_domain: "{{ k3s.ovirt.clusters[env_name]['storage_domain'] }}"
+    comment: "{{ k3s.ovirt['vms_comment'] }}"
+    nics:
+      - name: "{{ item.value.infra.nic_name | default('eth0') }}"
+        profile_name: "{{ item.value.infra.nic_profile_name | default(ipam_addresses[item.key]['vlan_name'] | default(ipam_vlan_name, true), true) }}"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: >-
+      {{
+        is_destroy_mode | ternary(
+          'Destroyed: ',
+          (item.value.infra.state == 'absent') | ternary(
+            'Destroyed: ',
+            (item.value.infra.state == 'stopped') | ternary('Stopped: ', 'Created: ')
+          )
+        )
+      }}{{ item.key }}
+  async: 2200
+  poll: 0
+  register: vm_jobs
+  when: >-
+    (is_destroy_mode and vm_exists[item.key])
+    or (not is_destroy_mode and not vm_exists[item.key] and item.value.infra.state != 'absent')
+    or (not is_destroy_mode and vm_exists[item.key] and item.value.infra.state == 'absent')
+    or (not is_destroy_mode and vm_exists[item.key] and item.value.infra.state == 'stopped' and vm_status[item.key] != 'down')
+
+
+
+
+- name: "Wait for VMs operations completed in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: job_result
+  until: job_result.finished
+  delay: 20
+  retries: "{{ ((k3s['vms_settings']['deploy_timeout'] | default(1500, true) | int) / 20) | int }}"
+  loop: "{{ vm_jobs.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - vm_jobs is defined
+    - vm_jobs.results is defined
+    - item.ansible_job_id is defined
+
+
+
+- name: "Gather facts about all virtual machines in oVirt after creation in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_vm_info:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    pattern: name="{{ item.key }}"
+    follow: [ disk_attachments ]
+  register: vms_list
+  loop_control:
+    label: "{{ item.key }}"
+  loop: "{{ vms_env | dict2items }}"
+
+
+- name: "Set fact VM exists and status again in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    vm_exists: "{{ vm_exists | default({}) | combine({ item.item.key: (item.ovirt_vms | length > 0) }) }}"
+    vm_status: "{{ vm_status | default({}) | combine({ item.item.key: (item.ovirt_vms[0].status if item.ovirt_vms | length > 0 else '') }) }}"
+  loop: "{{ vms_list.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+
+    
+
+#######################################################################################
+#  Create special disk for NFS if needed
+########################################################################################
+- name: "Check if dedicated NFS disk already exists in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_disk_info:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    pattern: "name={{ item.key }}_nfsdata"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}_nfsdata"
+  when:
+    - not is_destroy_mode
+    - vm_exists[item.key]
+    - item.value['k3s']['role'] == 'nfs'
+    - item.value['k3s']['nfs_on_dedicated_disk'] | default(true) | bool
+    - item.value['infra']['state'] != 'absent'
+  register: existing_nfs_disks
+
+
+- name: "Create or attach dedicated NFS disk in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_disk:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    id: "{{ (existing_nfs_disks.results[idx].ovirt_disks[0].id) if (existing_nfs_disks.results[idx].ovirt_disks | default([]) | length > 0) else omit }}"
+    name: "{{ item.key }}_nfsdata"
+    vm_name: "{{ item.key }}"
+    size: "{{ omit if (existing_nfs_disks.results[idx].ovirt_disks | default([]) | length > 0) else (item.value['infra']['disk_size'] | default('10GiB')) }}"
+    format: "{{ omit if (existing_nfs_disks.results[idx].ovirt_disks | default([]) | length > 0) else 'cow' }}"
+    interface: virtio_scsi
+    storage_domain: "{{ omit if (existing_nfs_disks.results[idx].ovirt_disks | default([]) | length > 0) else k3s.ovirt.clusters[env_name]['storage_domain'] }}"
+    bootable: false
+    activate: true
+    state: "{{ 'attached' if (existing_nfs_disks.results[idx].ovirt_disks | default([]) | length > 0) else 'present' }}"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.key }}, size: {{ item.value['infra']['disk_size'] | default('10GiB') }}"
+  when:
+    - not is_destroy_mode
+    - vm_exists[item.key]
+    - item.value['k3s']['role'] == 'nfs'
+    - item.value['k3s']['nfs_on_dedicated_disk'] | default(true) | bool
+    - item.value['infra']['state'] != 'absent'
+  retries: 6
+  register: vm_jobs_nfs_disks_create_or_attach
+
+
+- name: "Update dedicated NFS disk size if increased in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_disk:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    id: "{{ item.id }}"
+    size: "{{ item.item.value['infra']['disk_size'] | default('10GiB') }}"
+    state: present
+    description: "Dedicated K3s NFS disk for cluster {{ k3s.settings.cluster_name }}"
+  loop: "{{ vm_jobs_nfs_disks_create_or_attach.results }}"
+  loop_control:
+    index_var: idx
+    label: "{{ item.item.key }} -> {{ item.item.value['infra']['disk_size'] | default('10GiB') }}"
+  when:
+    - item is not skipped
+    - item.id is defined
+    - existing_nfs_disks.results[idx].ovirt_disks | default([]) | length > 0
+  retries: 6
+  register: vm_jobs_nfs_disks
+
+
+- name: "Build nfs_disks dictionary (vm_name -> disk_uuid) in cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    nfs_disks: "{{ nfs_disks | default({}) | combine({ item.item.key: item.id }) }}"
+  loop: "{{ vm_jobs_nfs_disks_create_or_attach.results }}"
+  loop_control:
+    label: "{{ item.item.key }} -> {{ item.id | default('skipped') }}"
+  when:
+    - item is not skipped
+    - item.id is defined
+
+
+
+#######################################################################################
+#  Resize disks of VMs
+########################################################################################
+
+
+- name: "Reset list attached disks to VMS in cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_disks: {}
+
+
+- name: "Get disks attached to VMs again in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_disks: >-
+      {{
+        vms_disks | default({})
+        | combine({
+            item.key: (
+              vms_list.results
+              | selectattr('item.key', 'equalto', item.key)
+              | map(attribute='ovirt_vms')
+              | flatten
+              | map(attribute='disk_attachments')
+              | flatten
+              | map('json_query', '{disk_id: disk.id, bootable: bootable}')
+              | list
+            )
+          })
+      }}
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - not is_destroy_mode
+
+
+
+- name: "Set bootable disks size of VM if defined in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_disk:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    id: "{{ item.1.disk_id }}"
+    name: "{{ item.0.key }}_boot"
+    description: "Disk OS K3s node for cluster {{ k3s.settings.cluster_name }}"
+    size: "{{ vms_env[item.0.key]['infra']['disk_size'] | default(omit, true) }}"
+    state: present
+  loop: "{{ vms_disks | dict2items | subelements('value') }}"
+  loop_control:
+    label: "{{ item.0.key }}, disk_id: {{ item.1.disk_id }}, target size: {{ vms_env[item.0.key]['infra']['disk_size'] | default('Original') }}"
+  when:
+    - not is_destroy_mode
+    - vm_exists[item.0.key]
+    - item.1.bootable | default(false) | bool
+    - not ( vms_env[item.0.key]['k3s']['role'] == 'nfs' and (vms_env[item.0.key]['k3s']['nfs_on_dedicated_disk'] | default(true) | bool) )
+    - vms_env[item.0.key]['infra']['state'] != 'absent'
+  retries: 6
+  register: vm_jobs_disks
+
+
+- name: "Set VMs with resized disk in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_ovirt_with_changed_disks: "{{ ((vms_ovirt_with_changed_disks | default([])) + boot_changed + nfs_changed) | unique }}"
+  vars:
+    boot_changed: "{{ vm_jobs_disks.results | default([]) | selectattr('changed', 'defined') | selectattr('changed') | map(attribute='item.0.key') | list }}"
+    nfs_changed: "{{ vm_jobs_nfs_disks.results | default([]) | selectattr('changed', 'defined') | selectattr('changed', 'equalto', true) | map(attribute='item.item.key') | list }}"
+  when: not is_destroy_mode
+
+
+#######################################################################################
+#  Start VMs
+########################################################################################
+
+
+- name: "Reconfigure VM if needed {{ env_name }}"
+  ovirt.ovirt.ovirt_vm:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    name: "{{ item.key }}"
+    comment: "{{ k3s.ovirt['vms_comment'] }}"
+    memory: "{{ item.value.infra.memory }}"
+    memory_guaranteed: "{{ item.value.infra.memory }}"
+    #memory_max: "{{ item.value.infra.maximum_memory }}"
+    cpu_cores: 1
+    cpu_sockets: "{{ item.value.infra.cpu_cores | int }}"
+    cpu_threads: 1
+    next_run: false
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Set parameters {{ item.key }}"
+  when: item.value.infra.state != 'absent' and not is_destroy_mode
+
+
+- name: "Starting VMs in cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_vm:
+    auth: "{{ ansible_facts['ovirt_auth'] }}"
+    name: "{{ item.key }}"
+    state: running
+    comment: "{{ k3s.ovirt['vms_comment'] }}"
+    cloud_init_persist: true
+    #cloud_init: "{{ (not vm_exists[item.key] and item.value.infra.state != 'absent') | ternary(vm_cloud_init_cfg, omit) }}"
+    cloud_init: "{{ vm_cloud_init_cfg }}"
+  vars:
+    vm_cloud_init_cfg:
+      dns_servers: "{{ (item.value.infra.dns_servers | default((ipam_addresses[item.key] | default({})).dns_servers, true) | default([], true)) | join(' ') }}"
+      nic_boot_protocol: static
+      nic_ip_address: "{{ ipam_addresses[item.key]['ip'] if ipam_addresses[item.key] is defined else item.value.infra.nic_ip_address }}"
+      nic_netmask: "{{ ipam_addresses[item.key]['netmask'] if ipam_addresses[item.key] is defined else item.value.infra.nic_netmask }}"
+      nic_gateway: "{{ ipam_addresses[item.key]['gateway'] if ipam_addresses[item.key] is defined else item.value.infra.nic_gateway }}"
+      nic_name: "{{ item.value.infra.nic_name | default('eth0') }}"
+      host_name: "{{ item.key }}"
+      custom_script: "{{ lookup('ansible.builtin.template', '../../vms_wait_and_disk_resize/templates/cloud-init.yaml.j2') }}"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Set running {{ item.key }}"
+  async: 2200
+  poll: 0
+  register: vm_jobs_start
+  when: (not vm_exists[item.key] or vm_status[item.key]=='down') and item.value.infra.state == 'running' and not is_destroy_mode
+
+
+
+- name: "Wait for VMs starting completed in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: job_start_result
+  until: job_start_result.finished
+  retries: 60
+  delay: 10
+  loop: "{{ vm_jobs_start.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - vm_jobs_start is defined
+    - vm_jobs_start.results is defined
+    - item.ansible_job_id is defined
+
+

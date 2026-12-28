@@ -1,0 +1,14 @@
+configs:
+{% for env_name in custom_registries %}
+{% set value = lookup('ansible.builtin.env', env_name) %}
+{% if value %}
+{% set parts = value.split('@', 1) %}
+{% if parts | length == 2 and ':' in parts[0] %}
+{% set credentials = parts[0].split(':', 1) %}
+  "{{ parts[1] }}":
+    auth:
+      username: "{{ credentials[0] }}"
+      password: "{{ credentials[1] }}"
+{% endif %}
+{% endif %}
+{% endfor %}

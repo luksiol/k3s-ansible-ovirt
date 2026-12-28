@@ -1,0 +1,338 @@
+---
+
+- name: Check config
+  ansible.builtin.import_playbook: playbooks/check_config.yaml
+
+- name: Load settings manage IPAM, Drain/Clean DNS
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Load deployment profile settings
+      import_role:
+        name: settings_deployprofile
+      tags: [ always ]
+
+    - name: IPAM for VMs and optional for API and Gateway
+      import_role:
+        name: net_ipam
+      tags: [ ipam, uncordon, delete, destroy ]
+      when: k3s.ipam.enabled | default(false)
+
+    - name: Drain/Uncordon/Clean DNS if needed
+      import_role:
+        name: k3s_drain_dns_clean
+      tags: [ drain, uncordon, delete, destroy ]
+
+- name: Create/Destroy VMs
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tasks:
+
+    - name: Create or destroy oVirt Virtual Machines
+      import_role:
+        name: vms_ovirt
+      tags: [ vms, ovirt, destroy ]
+
+    - name: Create or destroy VMware Virtual Machines
+      import_role:
+        name: vms_vmware
+      tags: [ vms, vmware, destroy ]
+
+    - name: Manage external dns VMs
+      import_role:
+        name: vms_dns
+      tags: [ vmsdns, destroy ]
+      when: (k3s.external_dns.enabled | default(false) and k3s.external_dns.vms_records.enabled  | default(true))
+
+
+- name: Wait for server after create and resize disks if required
+  hosts: cluster,nfs
+  become: true
+  gather_facts: false
+  roles:
+    - role: vms_wait_and_disk_resize
+      when: "'destroy' not in ansible_run_tags"
+  tags: [  vms ]
+
+
+
+- name: K3s Custom CA
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tags: [ k3s, init, join ]
+  tasks:
+    - name: Configure Custom CA if required
+      include_role:
+        apply:
+          tags: [ customca ]
+        name: k3s_custom_ca
+      when: k3s.settings.ca.custom_ca | default(false)
+      tags: [ customca ]
+
+
+- name: K3s prepare servers
+  hosts: cluster,nfs
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Run k3s_node_prepare role
+      ansible.builtin.include_role:
+        name: k3s_node_prepare
+      tags: [ k3s, nfs, prepare ]
+
+
+- name: K3s server init
+  hosts: "{{ groups['server'][0] }}"
+  become: true
+  gather_facts: false
+  vars:
+    mode: init
+  roles:
+    - k3s_cluster
+  tags: [ k3s, init ]
+
+
+
+- name: K3s Base Configuration
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tags: [ k3s ]
+  tasks:
+
+    - name: Fetch Kubeconfig and access token
+      import_role:
+        name: k3s_get_kubeconfig_and_token
+      tags: [ always ]
+#      when: "'k3s' in ansible_run_tags or 'all' in ansible_run_tags"
+#      tags: [ always ]
+      when:
+        - ansible_run_tags | intersect(['drain', 'uncordon', 'delete', 'vms', 'ovirt', 'vmware', 'destroy', 'customca',  'prepare', 'init',  'tools', 'k9s', 'helm', 'fluxcli']) | length == 0 or ansible_run_tags | intersect(['k3s', 'all']) | length > 0
+
+    - name: Deploy KubeVIP HA Load Balancer
+      import_role:
+        name: ha_kubevip
+      tags: [ kubevip ]
+
+    - name: Deploy Calico Network Provider
+      include_role:
+        apply:
+          tags: [ calico ]
+        name: net_calico
+      when: k3s.settings.network_provider | default('flannel') == "calico"
+      tags: [ calico ]
+
+    - name: Deploy Cilium Network Provider
+      include_role:
+        apply:
+          tags: [ cilium ]
+        name: net_cilium
+      when: k3s.settings.network_provider | default('flannel') == "cilium"
+      tags: [ cilium ]
+
+    - name: Deploy HA MetalLB
+      include_role:
+        apply:
+          tags: [ metallb ]
+        name: ha_metallb
+      tags: [ metallb ]
+      when: k3s.metallb.enabled | default(false)
+
+
+
+
+- name: K3s server/agent join
+  hosts: cluster
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    mode: join
+  roles:
+    - k3s_cluster
+  tags: [ k3s, join ]
+
+
+
+- name: K3s Additional Configration
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tags: [ k3s ]
+  tasks:
+    - name: Configure K3s taints, uncordon and labels
+      import_role:
+        name: k3s_taints_uncordon_labels
+      tags: [ taints, labels ]
+
+
+
+- name: K3s Post-Installation Components Management
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tags: [ infra ]
+
+  tasks:
+
+    - name: Deploy ClusterTrustBundle
+      include_role:
+        apply:
+          tags: [ bundle ]
+        name: infra_cluster_trust_bundle
+      tags: [ bundle ]
+
+    - name: Deploy Traefik Ingress Controller
+      include_role:
+        apply:
+          tags: [ traefik ]
+        name: infra_traefik
+      tags: [ traefik ]
+      when: k3s.traefik.enabled | default(false)
+
+    - name: Deploy CertManager
+      include_role:
+        apply:
+          tags: [ certmanager ]
+        name: infra_certmanager
+      tags: [ certmanager ]
+      when: k3s.certmanager.enabled | default(false)
+
+    - name: Deploy Gateway
+      include_role:
+        apply:
+          tags: [ gateway ]
+        name: infra_gateway
+      tags: [ gateway ]
+      when: k3s.gateway.enabled | default(false)
+
+
+    - name: Deploy External Secrets Operator (ESO)
+      include_role:
+        apply:
+          tags: [ eso ]
+        name: infra_eso
+      tags: [ eso ]
+      when: k3s.eso.enabled | default(false)
+
+    - name: Deploy External DNS
+      include_role:
+        apply:
+          tags: [ externaldns ]
+        name: infra_externaldns
+      tags: [ externaldns ]
+      when: k3s.external_dns.enabled | default(false)
+
+    - name: Deploy Ovirt CSI
+      include_role:
+        apply:
+          tags: [ ovirtcsi ]
+        name: infra_ovirt_csi
+      tags: [ ovirtcsi ]
+      when: k3s.ovirt_csi.enabled | default(false)
+
+    - name: Deploy Vmware CSI
+      include_role:
+        apply:
+          tags: [ vmwarecsi ]
+        name: infra_vmware_csi
+      tags: [ vmwarecsi ]
+      when: k3s.vmware_csi.enabled | default(false)
+
+    - name: Deploy NFS CSI
+      include_role:
+        apply:
+          tags: [ nfscsi ]
+        name: infra_nfs_csi
+      tags: [ nfscsi ]
+      when: k3s.nfs_csi.enabled | default(false)
+
+    - name: Deploy FluentBit
+      include_role:
+        apply:
+          tags: [ fluentbit ]
+        name: infra_fluentbit
+      tags: [ fluentbit ]
+      when: k3s.fluentbit.enabled | default(false)
+
+    - name: Deploy FluxOperator
+      include_role:
+        apply:
+          tags: [ flux ]
+        name: infra_flux_operator
+      tags: [ flux ]
+      when: k3s.flux_operator.enabled | default(false)
+
+    - name: Deploy Velero
+      include_role:
+        apply:
+          tags: [ velero ]
+        name: infra_velero
+      tags: [ velero ]
+      when: k3s.velero.enabled | default(false)
+
+    - name: Deploy Kured
+      include_role:
+        apply:
+          tags: [ kured ]
+        name: infra_kured
+      tags: [ kured ]
+      when: k3s.kured.enabled | default(false)
+
+
+- name: Upgrade plans  # At the end if we update other components
+  hosts: localhost
+  become: false
+  gather_facts: false
+  tags: [ k3s ]
+  tasks:
+
+    - name: Deploy Upgrade Plans
+      import_role:
+        name: k3s_upgrade_plans
+      tags: [ upgradeplans ]
+      when: k3s.upgrade_plans.enabled | default(false)
+
+
+
+- name: Install tools
+  hosts: "{{ groups['server'] }}"
+  become: true
+  gather_facts: false
+  tags: [ tools ]
+  tasks:
+
+    - name: Deploy K9s
+      include_role:
+        apply:
+          tags: [ k9s ]
+        name: tools_k9s
+      tags: [ k9s ]
+      when: k3s.k9s.enabled | default(false)
+
+    - name: Deploy Helm
+      include_role:
+        apply:
+          tags: [helm ]
+        name: tools_helm
+      tags: [ helm ]
+      when: k3s.helm.enabled | default(false)
+
+    - name: Deploy Flux CLI
+      include_role:
+        apply:
+          tags: [ fluxcli ]
+        name: tools_fluxcli
+      tags: [ fluxcli ]
+      when: k3s.fluxcli.enabled | default(false)
+
+    - name: Deploy Velero CLI
+      include_role:
+        apply:
+          tags: [ velerocli ]
+        name: tools_velerocli
+      tags: [ velerocli ]
+      when: k3s.velerocli.enabled | default(false)

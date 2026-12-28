@@ -1,0 +1,127 @@
+{% if item.value.cluster.startswith('vmware/') %}
+#cloud-config
+{% endif %}
+{% set root_vm_env = lookup('env', 'vm_root') | default('', true) %}
+{% set parts = root_vm_env.split(':') %}
+{% set root_pass_b64 = '' %}
+{% set root_ssh_key_b64 = '' %}
+{% if parts | length >= 2 %}
+{% set root_pass_b64 = parts[0] %}
+{% set root_ssh_key_b64 = parts[1] %}
+{% endif %}
+hostname: {{ item.key }}
+fqdn: {{ item.key }}
+package_update: {{ k3s.vms_settings.update_on_create | default('false')  }}
+package_upgrade: {{ k3s.vms_settings.update_on_create | default('false')  }}
+prefer_fqdn_over_hostname: true
+preserve_hostname: true
+manage_etc_hosts: false
+disable_root: {{ not ( k3s.vms_settings.permit_root_login_ssh | default('false') ) }}
+{% if root_ssh_key_b64 | default('') | trim != '' %}
+ssh_authorized_keys:
+ - "{{ root_ssh_key_b64 | default('') | b64decode | trim }}"
+{% endif %}
+ssh_deletekeys: true
+users:
+  - name: ansible
+    lock_passwd: true
+    gecos: Ansible
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - "{{ lookup('env', 'ansible_ssh_pub_key_BASE64') | b64decode | trim }}"
+{% set user_vm_env = lookup('env', 'vm_user') | default('', true) %}
+{% set parts = user_vm_env.split(':') %}
+{% if parts | length >= 2 %}
+{% set user_exists = true %}
+{% set user = parts[0] %}
+{% set pass_b64 = parts[1] %}
+{% set ssh_key_b64 = parts[2] if parts | length > 2 else '' %}
+  - name: "{{ user | trim }}"
+{% if pass_b64 and pass_b64 | trim != '' %}
+    lock_passwd: false
+    passwd: "{{ pass_b64 | b64decode | trim }}"
+{% else %}
+    lock_passwd: true
+{% endif %}
+    gecos: "{{ user | trim }}"
+    shell: /bin/bash
+{% if ssh_key_b64 and ssh_key_b64 | trim != '' %}
+    ssh_authorized_keys:
+      - "{{ ssh_key_b64 | b64decode | trim }}"
+{% endif %}
+{% endif %}
+ssh_pwauth: true
+write_files:
+  - path: /etc/hostname
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{ item.key }}
+  - path: /tmp/resize-root.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+      #!/bin/bash
+      set -e
+      exec > >(tee >(logger -t root-fs-resize)) 2>&1
+      ROOT_SRC=$(findmnt -n -o SOURCE {{ k3s.vms_settings.disk_resize.filesystem | default('/var') | trim }})
+      FSTYPE=$(findmnt -n -o FSTYPE {{ k3s.vms_settings.disk_resize.filesystem | default('/var') | trim }})
+      grow_part() {
+        local part="$1"
+        local disk_name part_num
+        disk_name=$(lsblk -ndo PKNAME "$part" | head -n1)
+        part_num=$(cat "/sys/class/block/$(basename "$part")/partition")
+        growpart "/dev/$disk_name" "$part_num" || [ $? -eq 1 ]
+      }
+      if lvs "$ROOT_SRC" >/dev/null 2>&1; then
+        VG_NAME=$(lvs --noheadings -o vg_name "$ROOT_SRC" | xargs)
+        LAST_PV=$(pvs --noheadings -o pv_name --sort pv_name -S vgname="$VG_NAME" | xargs | awk '{print $NF}')
+        grow_part "$LAST_PV"
+        pvresize "$LAST_PV"
+        lvresize -r -l +100%FREE "$ROOT_SRC"
+      else
+        grow_part "$ROOT_SRC"
+        case "$FSTYPE" in
+          ext2|ext3|ext4) resize2fs "$ROOT_SRC" ;;
+          xfs)            xfs_growfs {{ k3s.vms_settings.disk_resize.filesystem | trim }} ;;
+          btrfs)          btrfs filesystem resize max {{ k3s.vms_settings.disk_resize.filesystem | default('/var') | trim }} ;;
+          *) echo "Filesystem not supported: $FSTYPE" >&2; exit 1 ;;
+        esac
+      fi
+  - path: /etc/NetworkManager/conf.d/99-custom-dns.conf
+    content: |
+      [main]
+      dns=none
+  - path: /etc/resolv.conf
+    content: |
+{% for ip in item.value.infra.dns_servers %}
+      nameserver {{ ip }}
+{% endfor %}
+growpart:
+  devices: [/]
+  ignore_growroot_disabled: false
+  mode: auto
+{% if root_pass_b64 | trim != '' %}
+chpasswd:
+  expire: false
+  users:
+    - {name: root, password: {{ root_pass_b64 | b64decode | trim }} }
+{% endif %}
+runcmd:
+  - hostnamectl set-hostname {{ item.key }}
+  - /tmp/resize-root.sh
+  - rm /tmp/resize-root.sh
+{% if user_exists is defined and user_exists is true %}
+  - |
+    if [ -f /etc/debian_version ]; then
+      usermod -aG sudo {{ user | trim }}
+    elif [ -f /etc/redhat-release ]; then
+      usermod -aG wheel {{ user | trim }}
+    fi
+{% endif %}
+{% if k3s.vms_settings.permit_root_login_ssh | default('false') %}
+  - echo "PermitRootLogin yes" > /etc/ssh/sshd_config.d/01-permitrootlogin.conf
+  - chmod 600 /etc/ssh/sshd_config.d/01-permitrootlogin.conf
+{% endif %}
+  - systemctl restart sshd

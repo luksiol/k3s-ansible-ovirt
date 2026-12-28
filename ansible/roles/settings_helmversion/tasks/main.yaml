@@ -1,0 +1,11 @@
+---
+
+- name: "Check installed Helm version"
+  ansible.builtin.shell: "helm version --template='{% raw %}{{.Version}}{% endraw %}' | cut -c2"
+  register: helm_version_shell
+  changed_when: false
+  failed_when: false
+
+- name: "Set clean helm version fact"
+  ansible.builtin.set_fact:
+    helm_version: "{{ helm_version_shell.stdout | trim | int }}"

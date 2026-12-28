@@ -1,0 +1,20 @@
+---
+
+
+- name: "Global ClusterTrustBundle"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    apply: true
+    server_side_apply:
+      field_manager: kustomize-controller
+    definition:
+      apiVersion: certificates.k8s.io/v1beta1
+      kind: ClusterTrustBundle
+      metadata:
+        name: "{{ deploy_profile.custom_ca_bundle_name }}"
+      spec:
+        trustBundle: "{{ k3s.trusted_CAs }}"
+  when:
+    - (k3s.trusted_CAs | default('', true) | string | trim | length) > 0
+

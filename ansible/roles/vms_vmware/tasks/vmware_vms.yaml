@@ -1,0 +1,500 @@
+---
+
+- name: Set fact destroy or create mode
+  ansible.builtin.set_fact:
+    is_destroy_mode: "{{ 'destroy' in ansible_run_tags }}"
+
+
+
+- name: "Set credentials to Vmware cluster {{ env_name }}"
+  set_fact:
+    vmware_hostname: "{{ vmware_connection_string | regex_replace('^https?://[^@]+@([^/:]+).*$', '\\1') }}"
+    vmware_username: "{{ vmware_connection_string | regex_search('https?://([^:]+):', '\\1') | first | urldecode }}"
+    vmware_password: "{{ vmware_connection_string | regex_search('https?://[^:]+:([^@]+)@', '\\1') | first | urldecode }}"
+    #ca_file: "{{ (k3s.ovirt.clusters[env_name]['ca'] is defined and k3s.ovirt.clusters[env_name]['ca'] != false) | ternary('/tmp/ovirt_ca_'+env_name+'.pem', omit) }}"
+    vmware_insecure: "{{ k3s.vmware.clusters[env_name]['insecure'] | default(false) | bool }}"
+    vmware_environment: >-
+      {{
+        (
+          {
+            'SSL_CERT_FILE': '/tmp/vmware_' ~ env_name ~ '-ca.pem',
+            'REQUESTS_CA_BUNDLE': '/tmp/vmware_' ~ env_name ~ '-ca.pem'
+          }
+          if not (k3s.vmware.clusters[env_name]['insecure'] | default(false) | bool)
+          else {}
+        ) | to_yaml | from_yaml
+      }}
+  no_log: true
+
+
+
+
+
+- name: "Gather facts about all virtual machines in VMware cluster: {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_vm_info:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    folder: "/{{ k3s.vmware.clusters[env_name]['datacenter']}}/vm/{{ k3s.vmware.clusters[env_name]['folder']}}"
+    vm_type: vm
+    show_cluster: false
+    show_datacenter: false
+    show_net: false
+    show_tag: false
+    show_attribute: false
+    show_allocated: false
+  register: cluster_vms_info
+
+
+
+- name: "Set fact VM exists and status for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vm_exists: "{{ vm_exists | default({}) | combine({ item.key: (item.key in existing_vms) }) }}"
+    vm_status: >-
+      {{
+        vm_status | default({}) | combine({
+          item.key: (
+            '' if item.key not in existing_vms else
+            'running' if (cluster_vms_info.virtual_machines | selectattr('guest_name', 'equalto', item.key) | map(attribute='power_state') | first) == 'poweredOn' else
+            'down' if (cluster_vms_info.virtual_machines | selectattr('guest_name', 'equalto', item.key) | map(attribute='power_state') | first) == 'poweredOff' else
+            'suspended'
+          )
+        })
+      }}
+  vars:
+    existing_vms: "{{ cluster_vms_info.virtual_machines | map(attribute='guest_name') | list }}"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+
+
+
+
+
+#######################################################################################
+#  Stop VM before remove and detach disks for sure
+########################################################################################
+
+- name: "Stop VMs before delete in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    folder: "{{ k3s.vmware.clusters[env_name]['folder'] }}"
+    name: "{{ item.key }}"
+    state: poweredoff
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Set running {{ item.key }}"
+  async: 2200
+  poll: 0
+  register: vm_jobs_stop
+  when:
+    - vm_exists[item.key]
+    - is_destroy_mode or (item.value.infra.state == 'absent')
+
+
+
+
+- name: "Wait for VMs were stopped in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: job_stop_result
+  until: job_stop_result.finished
+  retries: 60
+  delay: 10
+  loop: "{{ vm_jobs_stop.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - vm_jobs_stop is defined
+    - vm_jobs_stop.results is defined
+    - item.ansible_job_id is defined
+
+
+- name: "Get VMs disk information in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest_disk_info:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    name: "{{ item.key }}"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Get disks from VM {{ item.key }}"
+  register: vm_disks_info
+  when:
+    - vm_exists[item.key]
+    - is_destroy_mode or (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0
+    - is_destroy_mode or item.value.infra.state == 'absent'
+
+
+- name: Reset VM disks list to detach
+  ansible.builtin.set_fact:
+    vm_disks_to_detach: []
+  when:
+    - is_destroy_mode or (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0
+
+
+- name: Prepare VM disks list
+  ansible.builtin.set_fact:
+    vm_disks_to_detach: "{{ vm_disks_to_detach + vm_disks_for_vm }}"
+  vars:
+    vm_disks_for_vm: >-
+      {{
+        item.guest_disk_info
+        | dict2items
+        | map(attribute='value')
+        | map('combine', {'vm_name': item.item.key})
+        | list
+      }}
+  loop: "{{ vm_disks_info.results | selectattr('guest_disk_info', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - is_destroy_mode or (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0
+
+
+- name: "Detach all VM disks except SCSI 0:0 in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest_disk:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    name: "{{ item.vm_name }}"
+    disk:
+      - state: absent
+        scsi_controller: "{{ item.controller_bus_number | int }}"
+        unit_number: "{{ item.unit_number | int }}"
+        destroy: false
+  loop: "{{ vm_disks_to_detach }}"
+  loop_control:
+    label: "Detach from VM {{ item.vm_name }} disk {{ item.label }}"
+  when:
+    - is_destroy_mode or (vms_env | dict2items | selectattr('value.infra.state', 'equalto', 'absent') | list | length) > 0
+    - item.controller_bus_number | int != 0 or item.unit_number | int != 0
+
+
+#######################################################################################
+#  Create / Destroy VMs
+########################################################################################
+
+
+- name: "{{ is_destroy_mode | ternary('Destroy', 'Create/Destroy/Stop and configure') }} VMs in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    cluster: "{{ k3s.vmware.clusters[env_name]['cluster'] }}"
+    datastore: "{{ k3s.vmware.clusters[env_name].get('datastore') | default(omit, true) }}"
+    folder: "{{ k3s.vmware.clusters[env_name]['folder'] }}"
+    name: "{{ item.key }}"
+    template: "{{ item.value.infra.template_name }}"
+    state: >-
+      {{
+        'absent' if (is_destroy_mode or item.value.infra.state == 'absent')
+        else 'poweredoff' if item.value.infra.state == 'stopped'
+        else 'poweredoff' if item.value.infra.state == 'drained'
+        else 'present'
+      }}
+    force: true
+    linked_clone: "{{ k3s.vmware.clusters[env_name]['linked_clone'] | default(false) | bool }}"
+    snapshot_src: "{{ k3s.vmware.clusters[env_name]['linked_clone'] | default(false) | ternary(k3s.vmware.clusters[env_name]['snapshot_src'], omit) }}"
+    convert: "{{ k3s.vmware.clusters[env_name]['disk_provisioning'] | default('thick') }}"   # thin | thick | eagerzeroedthick
+    annotation: "{{ k3s.vmware['vms_comment'] }}"
+    hardware:
+      hotadd_cpu: true
+      hotadd_memory: true
+      memory_mb: "{{ (item.value.infra.memory | replace('GiB', '') | replace('GB', '') | trim | int) * 1024 }}"
+      memory_reservation_lock: "{{ k3s.vmware.clusters[env_name]['memory_reservation_lock'] | default(false) }}"
+      num_cpus: "{{ item.value.infra.cpu_cores | int }}"
+      num_cpu_cores_per_socket: 1
+    advanced_settings:
+      - key: "disk.EnableUUID"
+        value: "TRUE"
+      - key: guestinfo.userdata
+        value: "{{ lookup('ansible.builtin.template', '../../vms_wait_and_disk_resize/templates/cloud-init.yaml.j2') | b64encode }}"
+      - key: guestinfo.userdata.encoding
+        value: base64
+#      - key: guestinfo.metadata
+#        value: "{{ ('instance-id: ' ~ item.key ~ '\nlocal-hostname: ' ~ item.key ~ '\n') | b64encode }}"
+      - key: guestinfo.metadata
+        value: >-
+          {{
+            {
+              'instance-id': item.key,
+              'local-hostname': item.key,
+              'network': {
+                'version': 2,
+                'ethernets': {
+                  item.value.infra.nic_name: {
+                    'addresses': [
+                      (
+                        (ipam_addresses[item.key]['ip'] if ipam_addresses[item.key] is defined else item.value.infra.nic_ip_address)
+                        ~ '/' ~
+                        (ipam_addresses[item.key]['netmask'] if ipam_addresses[item.key] is defined else item.value.infra.nic_netmask)
+                      ) | ansible.utils.ipaddr('host/prefix')
+                    ],
+                    'gateway4': ipam_addresses[item.key]['gateway'] if ipam_addresses[item.key] is defined else item.value.infra.nic_gateway,
+                    'nameservers': {
+                      'addresses': item.value.infra.dns_servers | default((ipam_addresses[item.key] | default({})).dns_servers, true) | default([], true)
+                    }
+                  }
+                }
+              }
+            } | to_nice_yaml | b64encode
+          }}
+      - key: guestinfo.metadata.encoding
+        value: base64
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: >-
+      {{
+        is_destroy_mode | ternary(
+          'Destroyed: ',
+          (item.value.infra.state == 'absent') | ternary(
+            'Destroyed: ',
+            (item.value.infra.state == 'stopped') | ternary('Stopped: ', 'Created: ')
+          )
+        )
+      }}{{ item.key }}
+  async: 2200
+  poll: 0
+  register: vm_jobs
+  when: >-
+    (is_destroy_mode and vm_exists[item.key])
+    or (not is_destroy_mode and not vm_exists[item.key] and item.value.infra.state != 'absent')
+    or (not is_destroy_mode and vm_exists[item.key] and item.value.infra.state == 'absent')
+    or (not is_destroy_mode and vm_exists[item.key] and item.value.infra.state == 'stopped' and vm_status[item.key] != 'down')
+
+
+
+- name: "Wait for VMs operations completed in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: job_result
+  until: job_result.finished
+  delay: 20
+  retries: "{{ ((k3s['vms_settings']['deploy_timeout'] | default(1500, true) | int) / 20) | int }}"
+  loop: "{{ vm_jobs.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - vm_jobs is defined
+    - vm_jobs.results is defined
+    - item.ansible_job_id is defined
+
+
+
+- name: "Create NICs in VMs in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    folder: "{{ k3s.vmware.clusters[env_name]['folder'] }}"
+    name: "{{ item.key }}"
+    networks:
+      - name: "{{ item.value.infra.nic_profile_name | default(ipam_addresses[item.key]['vlan_name'] | default(ipam_vlan_name, true), true) }}"
+        type: static
+        start_connected: true
+        connected: true
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: >-
+    (not vm_exists.get(item.key, false) and item.value.infra.state != 'absent' and not is_destroy_mode)
+
+
+
+
+#######################################################################################
+#  Create special disk for NFS if needed
+#   - tested FCD, can create but ansible doesn;y support attach
+#     so leave only detach disk with data when destroy environment
+#     if we recreate env, we need manual remove new created disk
+#     and attach original one.
+########################################################################################
+
+- name: "Create or resize dedicated NFS disk in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest_disk:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    name: "{{ item.key }}"
+    disk:
+      - size: "{{ (item.value['infra']['disk_size'] | default('10GiB')) | regex_replace('iB$', 'B') }}"
+        type: "{{ k3s.vmware.clusters[env_name]['disk_provisioning'] | default('thick') }}"
+        datastore: "{{ k3s.vmware.clusters[env_name]['datastore'] }}"
+        state: present
+        scsi_controller: 0
+        unit_number: 1
+        scsi_type: paravirtual
+  delegate_to: localhost
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}, size: {{ item.value['infra']['disk_size'] | default('10GiB') }}"
+  when:
+    - not is_destroy_mode 
+    - item.value.infra.state != 'absent'
+    - item.value['k3s']['role'] == 'nfs'
+    - item.value['k3s']['nfs_on_dedicated_disk'] | default(true) | bool
+  register: vm_jobs_nfs_disks_create_or_attach
+
+
+- name: "Build nfs_disks dictionary (vm_name -> disk_uuid) in cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    nfs_disks: >-
+      {{
+        nfs_disks | default({}) | combine({
+          item.item.key: (
+            item.disk_data.values()
+            | selectattr('unit_number', 'equalto', 1)
+            | selectattr('controller_key', 'equalto', 1000)
+            | map(attribute='backing_uuid')
+            | first
+            | replace('-', '')
+            | lower
+          )
+        })
+      }}
+  loop: "{{ vm_jobs_nfs_disks_create_or_attach.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - item is not skipped
+    - item.disk_data is defined
+
+#######################################################################################
+#  Resize disks of VMs
+########################################################################################
+
+- name: "Resize VMs disk in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest_disk:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    name: "{{ item.key }}"
+    disk:
+      - size_gb: "{{ (item.value.infra.disk_size | replace('GiB', '') | replace('GB', '') | trim | int) }}"
+        state: present
+        scsi_controller: 0
+        unit_number: 0
+        scsi_type: paravirtual
+        datastore: "{{ k3s.vmware.clusters[env_name].get('datastore') | default(omit, true) }}"
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}, target size: {{ item.value.infra.disk_size | default('Original') }}"
+  register: vmware_disk_jobs
+  when:
+    - not is_destroy_mode 
+    - item.value.infra.state != 'absent'
+    - not ( vms_env[item.key]['k3s']['role'] == 'nfs' and (vms_env[item.key]['k3s']['nfs_on_dedicated_disk'] | default(true) | bool) )
+    - vms_env[item.key]['infra']['disk_size'] is defined
+    - vms_env[item.key]['infra']['disk_size'] != ''
+
+
+- name: Set VMs with resized disk but running in cluster {{ env_name }}
+  ansible.builtin.set_fact:
+    vms_vmware_with_changed_disks: "{{ (vms_vmware_with_changed_disks | default([]) + [item.item.key]) | unique }}"
+  loop: "{{ vmware_disk_jobs.results | selectattr('changed', 'defined') | selectattr('changed', 'equalto', true) | list }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - not is_destroy_mode
+    - vms_env[item.item.key]['infra']['state'] | default('') != 'absent'
+
+- name: "Set VMs with resized NFS disk in cluster {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_vmware_with_changed_disks: "{{ (vms_vmware_with_changed_disks | default([]) + [item.item.key]) | unique }}"
+  loop: "{{ vm_jobs_nfs_disks_create_or_attach.results | default([]) | selectattr('changed', 'defined') | selectattr('changed', 'equalto', true) | list }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - not is_destroy_mode
+    - vms_env[item.item.key]['infra']['state'] | default('') != 'absent'
+
+
+
+#######################################################################################
+#  Start VMs
+#######################################################################################
+
+- name: "Reconfigure VM if needed {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    folder: "{{ k3s.vmware.clusters[env_name]['folder'] }}"
+    name: "{{ item.key }}"
+    hardware:
+      hotadd_cpu: true
+      hotadd_memory: true
+      memory_mb: "{{ (item.value.infra.memory | replace('GiB', '') | replace('GB', '') | trim | int) * 1024 }}"
+      memory_reservation_lock: "{{ k3s.vmware.clusters[env_name]['memory_reservation_lock'] | default(false) }}"
+      num_cpus: "{{ item.value.infra.cpu_cores | int }}"
+      num_cpu_cores_per_socket: 1   # 1 socket
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Set parameters {{ item.key }}"
+  when: item.value.infra.state != 'absent' and not is_destroy_mode
+
+
+- name: "Starting VMs in cluster {{ env_name }}"
+  environment: "{{ vmware_environment }}"
+  community.vmware.vmware_guest:
+    hostname: "{{ vmware_hostname }}"
+    username: "{{ vmware_username }}"
+    password: "{{ vmware_password }}"
+    validate_certs: "{{ not vmware_insecure }}"      
+    datacenter: "{{ k3s.vmware.clusters[env_name]['datacenter'] }}"
+    folder: "{{ k3s.vmware.clusters[env_name]['folder'] }}"
+    name: "{{ item.key }}"
+    state: poweredon
+  loop: "{{ vms_env | dict2items }}"
+  loop_control:
+    label: "Set running {{ item.key }}"
+  async: 2200
+  poll: 0
+  register: vm_jobs_start
+  when: (not vm_exists[item.key] or vm_status[item.key]=='down') and item.value.infra.state == 'running' and not is_destroy_mode
+
+
+- name: "Wait for VMs starting completed in cluster {{ env_name }}"
+  ansible.builtin.async_status:
+    jid: "{{ item.ansible_job_id }}"
+  register: job_start_result
+  until: job_start_result.finished
+  retries: 60
+  delay: 10
+  loop: "{{ vm_jobs_start.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - vm_jobs_start is defined
+    - vm_jobs_start.results is defined
+    - item.ansible_job_id is defined    

@@ -1,0 +1,43 @@
+---
+
+- name: "Check FluxCLI version"
+  ansible.builtin.command: '/usr/local/bin/flux version --client'
+  register: flux_current_version
+  failed_when: false
+  changed_when: false
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - k3s.fluxcli.state == 'present'
+
+- name: "Get FluxCLI installation script"
+  ansible.builtin.get_url:
+    url: "https://fluxcd.io/install.sh"
+    dest: "/tmp/flux_install.sh"
+    mode: "0755"
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - (flux_current_version.stdout | default('') | regex_search('[0-9]+\.[0-9]+\.[0-9]+') | default('')) != hostvars['localhost']['deploy_profile']['flux']['operator_flux_version']
+    - k3s.fluxcli.state == 'present'
+
+
+- name: "Ensure FluxCLI is installed"
+  ansible.builtin.shell: "/tmp/flux_install.sh /usr/local/bin"
+  environment:
+    FLUX_VERSION: "{{ hostvars['localhost']['deploy_profile']['flux']['operator_flux_version'] }}"
+    PATH: "/usr/local/bin:/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
+  register: fluxcli_install_output
+  changed_when: "'Installing flux to' in fluxcli_install_output.stdout"
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - (flux_current_version.stdout | default('') | regex_search('[0-9]+\.[0-9]+\.[0-9]+') | default('')) != hostvars['localhost']['deploy_profile']['flux']['operator_flux_version']
+    - k3s.fluxcli.state == 'present'
+
+
+- name: Ensure FluxCLI is absent
+  ansible.builtin.file:
+    path: /usr/local/bin/flux
+    state: absent
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == "running"
+    - k3s.fluxcli.state == "absent"
+

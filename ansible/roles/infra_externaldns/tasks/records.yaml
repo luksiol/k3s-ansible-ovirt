@@ -1,0 +1,21 @@
+---
+
+
+
+
+- name: "Create/Destroy ExternalDNS records via DNSEndpoint CRD"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ desired_state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-externaldns
+    definition: "{{ lookup('template', 'templates/dns-endpoints.yaml.j2') | from_yaml }}"
+  vars:
+    desired_state: "{{ 'absent' if (k3s.external_dns.state | default('present') == 'absent' or server.state | default('present') == 'absent') else 'present' }}"
+  loop: "{{ k3s.external_dns.servers }}"
+  loop_control:
+    label: "{{ server.name }}, state: {{ desired_state }}"
+    loop_var: server
+
+

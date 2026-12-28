@@ -1,0 +1,135 @@
+---
+
+
+- name: "Ensure OpenBao secret app_role is {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-eso
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: openbao-approle-secret
+        namespace: eso-system
+      type: Opaque
+      stringData:
+        secret-id: "{{ lookup('env', 'openbao_role_secret').split(':')[1] }}"
+
+
+- name: "Ensure ClusterSecretStore for OpenBao {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-eso
+    definition:
+      apiVersion: external-secrets.io/v1
+      kind: ClusterSecretStore
+      metadata:
+        name: "openbao-store-{{ item.key | replace('_', '-') }}"
+      spec:
+        retrySettings:
+          maxRetries: 5
+          retryInterval: "120s"
+        provider:
+          vault:
+            server: "{{ k3s.eso.openbao.url }}"
+            path: "{{ item.key }}"
+            version: "v2"
+            auth:
+              appRole:
+                path: "approle"
+                roleId: "{{ lookup('env', 'openbao_role_secret').split(':')[0] }}"
+                secretRef:
+                  name: openbao-approle-secret
+                  key: secret-id
+                  namespace: eso-system
+  loop_control:
+    label: "{{ item.key }}"
+  loop: "{{ k3s.eso.openbao.stores | dict2items }}"
+  when: >
+    (k3s.eso.state == 'present' and k3s.eso.openbao.state == 'present')
+    or
+    ((k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') and  cstore_crd_check.resources | length > 0)
+
+
+
+- name: "Ensure ExternalSecrets for OpenBao secrets {{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') else 'present' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-eso
+    definition:
+      apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      metadata:
+        name: "openbao-{{ item.0.key | replace('/', '-') | replace('_', '-') }}-{{ item.1.name | replace('.', '-') }}"
+        namespace: "{{ item.1.namespace | default('gateway-system') }}"
+      spec:
+        refreshInterval: "{{ k3s.eso.openbao.interval }}"
+        secretStoreRef:
+          name: "openbao-store-{{ item.0.key | replace('/', '-') | replace('_', '-') }}"
+          kind: ClusterSecretStore
+        target:
+          name: "{{ item.1.name | replace('.', '-') | replace('_', '-') }}-tls-secret"
+          creationPolicy: Owner
+          deletionPolicy: Delete
+          template:
+            engineVersion: v2
+            type: kubernetes.io/tls
+            metadata:
+              annotations:
+                external-secrets.io/validate-tls: "false"
+                reloader.stakater.com/auto: "true"
+            data:
+              ca.crt: |
+                {% raw %}{{ $data := fromJson .raw_secret }}{% endraw %}
+                {% raw %}{{ if hasKey $data "files" }}{% endraw %}
+                {% raw %}{{ index $data "files" "{% endraw %}{{ item.1.fields.ca }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ else }}{% endraw %}
+                {% raw %}{{ index $data "{% endraw %}{{ item.1.fields.ca }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ end }}{% endraw %}
+              tls.crt: |
+                {% raw %}{{ $data := fromJson .raw_secret }}{% endraw %}
+                {% raw %}{{ if hasKey $data "files" }}{% endraw %}
+                {% raw %}{{ index $data "files" "{% endraw %}{{ item.1.fields.crt }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ else }}{% endraw %}
+                {% raw %}{{ index $data "{% endraw %}{{ item.1.fields.crt }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ end }}{% endraw %}
+                
+                {% raw %}{{ $data := fromJson .raw_secret }}{% endraw %}
+                {% raw %}{{ if hasKey $data "files" }}{% endraw %}
+                {% raw %}{{ index $data "files" "{% endraw %}{{ item.1.fields.ca }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ else }}{% endraw %}
+                {% raw %}{{ index $data "{% endraw %}{{ item.1.fields.ca }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ end }}{% endraw %}
+              tls.key: |
+                {% raw %}{{ $data := fromJson .raw_secret }}{% endraw %}
+                {% raw %}{{ if hasKey $data "files" }}{% endraw %}
+                {% raw %}{{ index $data "files" "{% endraw %}{{ item.1.fields.key }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ else }}{% endraw %}
+                {% raw %}{{ index $data "{% endraw %}{{ item.1.fields.key }}{% raw %}" }}{% endraw %}
+                {% raw %}{{ end }}{% endraw %}
+        data:
+          - secretKey: raw_secret
+            remoteRef:
+              conversionStrategy: Default
+              decodingStrategy: None
+              key: "{{ item.1.path }}"
+              metadataPolicy: None
+              nullBytePolicy: Ignore
+  loop_control:
+    label: "{{ item.1.name }}"
+  loop: "{{ k3s.eso.openbao.stores | dict2items | subelements('value') }}"
+  when: >
+    (k3s.eso.state == 'present' and k3s.eso.openbao.state == 'present')
+    or
+    ((k3s.eso.state == 'absent' or k3s.eso.openbao.state == 'absent') and  esecret_crd_check.resources | length > 0)
+
+

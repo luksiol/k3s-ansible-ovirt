@@ -1,0 +1,72 @@
+---
+
+
+- name: "Create/Destroy TSIG secret for RFC2136 issuers"
+  kubernetes.core.k8s:
+    state: "{{ (k3s.certmanager.state == 'absent') | ternary('absent', issuer.state | default('present')) }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ issuer.name }}-tsig"
+        namespace: cert-manager-system
+      type: Opaque
+      stringData:
+        tsig-secret: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' + issuer.rfc2136.tsig_dns) | split(':'))[2] }}"
+  loop: "{{ k3s.certmanager.clusterissuers | selectattr('type', 'equalto', 'rfc2136') | list }}"
+  loop_control:
+    loop_var: issuer
+    label: "TSIG secret: {{ issuer.name }}-tsig"
+  no_log: true
+
+
+
+- name: "Create/Destroy ClusterIssuer certmanager"
+  kubernetes.core.k8s:
+    state: "{{ (k3s.certmanager.state == 'absent') | ternary('absent', issuer.state | default('present')) }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-certmanager
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: "{{ issuer.name }}"
+      spec:
+        acme: "{{ acme_base | combine(ca_part) }}"
+  vars:
+    ca_pem: "{{ issuer.ca | default('') | string | trim }}"
+    has_ca: "{{ ca_pem not in ['', 'False', 'false'] }}"
+    ca_part: "{{ {'caBundle': ((ca_pem + '\n') | b64encode)} if has_ca else {} }}"
+    http01_solver:
+      http01:
+        gatewayHTTPRoute:
+          parentRefs:
+            - group: gateway.networking.k8s.io
+              kind: Gateway
+              name: gateway-shared
+              namespace: gateway-system
+    rfc2136_solver:
+      dns01:
+        rfc2136:
+          nameserver: "{{ issuer.rfc2136.nameserver | default('') }}"
+          tsigKeyName: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' + issuer.rfc2136.tsig_dns) | split(':'))[0] }}"
+          tsigAlgorithm: "{{ (lookup('ansible.builtin.env', 'DNS_tsig_' + issuer.rfc2136.tsig_dns) | split(':'))[1] | replace('-', '') }}"
+          tsigSecretSecretRef:
+            name: "{{ issuer.name }}-tsig"
+            key: tsig-secret
+    acme_base:
+      email: "{{ issuer.email }}"
+      server: "{{ issuer.url }}"
+      privateKeySecretRef:
+        name: "{{ issuer.name }}-account-key"
+      solvers: "{{ [http01_solver] if issuer.type == 'http01' else [rfc2136_solver] }}"
+  loop: "{{ k3s.certmanager.clusterissuers }}"
+  loop_control:
+    loop_var: issuer
+    label: "ClusterIssuer: {{ issuer.name }}, type: {{ issuer.type }}, CA: {{ 'custom' if (issuer.ca | default('') | string | trim not in ['', 'False', 'false']) else 'system' }}"
+  when: (k3s.certmanager.state == 'present') or (k3s.certmanager.state == 'absent' and clusterissuers_crd_exists)
+
+

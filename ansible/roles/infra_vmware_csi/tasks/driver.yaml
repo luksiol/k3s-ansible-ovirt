@@ -1,0 +1,42 @@
+---
+
+- name: "Ensure VMware CSI Repo is {{ k3s.vmware_csi.state }}"
+  kubernetes.core.helm_repository:
+    state: "{{ k3s.vmware_csi.state }}"
+    name: vsphere-tmm
+    repo_url: "https://vsphere-tmm.github.io/helm-charts"
+
+
+
+- name: "Ensure VMware CSI is {{ k3s.vmware_csi.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.vmware_csi.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "vsphere-csi"
+    chart_ref: vsphere-tmm/vsphere-csi
+    chart_version: "{{ deploy_profile.vmware_csi_chart_version }}"
+    release_namespace: "vmware-csi-system"
+    create_namespace: false
+    wait: true
+    timeout: "10m"
+    values:
+      global:
+        config:
+          existingSecret: "vsphere-config-secret"
+          storageclass:
+            enabled: false
+      controller:
+        replicaCount: 1
+        tolerations:
+          - operator: Exists
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+        livenessProbe:
+          periodSeconds: 30
+          timeoutSeconds: 5
+      node:
+        tolerations:
+          - operator: Exists
+        livenessProbe:
+          periodSeconds: 30
+          timeoutSeconds: 5

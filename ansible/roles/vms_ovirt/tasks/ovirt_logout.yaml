@@ -1,0 +1,5 @@
+---
+- name: "Logout from Ovirt cluster {{ env_name }}"
+  ovirt.ovirt.ovirt_auth:
+    state: absent
+    ovirt_auth: "{{ ansible_facts['ovirt_auth'] }}"

@@ -1,0 +1,28 @@
+---
+
+
+- name: Wait for SSH connection to node
+  ansible.builtin.wait_for_connection:
+    timeout: 300
+    sleep: 10
+    connect_timeout: 10
+  check_mode: false
+  any_errors_fatal: true
+
+
+- name: Info about update OS
+  ansible.builtin.debug:
+    msg: "Update_on_create: true in cloud-init when first deploy VM now will update OS, this take a while"
+  when: k3s.vms_settings.update_on_create | default(false) | bool
+
+- name: Wait for finish cloud-init by cloud-init status
+  become: true
+  ansible.builtin.command: cloud-init status --wait
+  register: cloud_init_wait
+  failed_when:
+    - "'disabled' not in cloud_init_wait.stdout"
+    - "'done' not in cloud_init_wait.stdout"
+  changed_when: false
+  check_mode: false
+  any_errors_fatal: true
+

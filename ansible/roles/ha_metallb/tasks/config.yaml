@@ -1,0 +1,80 @@
+---
+
+
+- name: Check if MetalLB CRD exists
+  kubernetes.core.k8s_info:
+    kind: CustomResourceDefinition
+    name: ipaddresspools.metallb.io
+  register: metallb_crd_check
+  failed_when: false
+  when: metallb_state == 'absent'
+
+
+
+- name: "Ensure VIP Workload IP Pool for MetalLB is {{ metallb_state }}"
+  kubernetes.core.k8s:
+    state: "{{ metallb_state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-metallb
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      - apiVersion: metallb.io/v1beta1
+        kind: IPAddressPool
+        metadata:
+          name: apps-pool
+          namespace: metallb-system
+        spec:
+          addresses:
+            # Wykorzystaj wolny zakres IP ze swojej sieci lokalnej
+            - "{{ k3s_workload_ip }}/32"
+  when: metallb_state == 'present' or (metallb_crd_check.resources is defined and metallb_crd_check.resources | length > 0)
+
+
+# --- TRYB L2 ---
+- name: "Ensure Metallb Advertisement L2 is {{ 'present' if (metallb_state and k3s.settings.workload_ha_mode != 'bgp') else 'absent' }}"
+  kubernetes.core.k8s:
+    apply: true
+    server_side_apply:
+      field_manager: ansible-metallb
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ 'present' if (metallb_state and k3s.settings.workload_ha_mode != 'bgp') else 'absent' }}"
+    definition:
+      - apiVersion: metallb.io/v1beta1
+        kind: L2Advertisement
+        metadata:
+          name: l2-advertisement
+          namespace: metallb-system
+        spec:
+          ipAddressPools:
+            - apps-pool
+  when: metallb_state == 'present' or (metallb_crd_check.resources is defined and metallb_crd_check.resources | length > 0)
+
+
+- name: "Ensure Metallb BGP is {{ 'present' if (metallb_state and k3s.settings.workload_ha_mode != 'bgp') else 'absent' }}"
+  kubernetes.core.k8s:
+    state: "{{ 'present' if (metallb_state and k3s.settings.workload_ha_mode == 'bgp') else 'absent' }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-metallb
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      - apiVersion: metallb.io/v1beta2
+        kind: BGPPeer
+        metadata:
+          name: router-bird
+          namespace: metallb-system
+        spec:
+          myASN: "{{ k3s.settings.bgp.peer_as }}"
+          peerASN: "{{ k3s.settings.bgp.peer_as }}"
+          peerAddress: "{{ k3s.settings.bgp.peer_ip }}"
+      - apiVersion: metallb.io/v1beta1
+        kind: BGPAdvertisement
+        metadata:
+          name: bgp-advertisement
+          namespace: metallb-system
+        spec:
+          ipAddressPools:
+            - apps-pool
+  when: metallb_state == 'present' or (metallb_crd_check.resources is defined and metallb_crd_check.resources | length > 0)
+

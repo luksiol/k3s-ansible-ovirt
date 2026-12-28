@@ -1,0 +1,21 @@
+---
+
+
+- name: CertManager Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - kured.yaml
+    - namespace.yaml
+  when:
+    - k3s.certmanager.state == 'absent'
+
+
+
+- name: CertManager Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - kured.yaml
+  when:
+    - k3s.certmanager.state == 'present'
+

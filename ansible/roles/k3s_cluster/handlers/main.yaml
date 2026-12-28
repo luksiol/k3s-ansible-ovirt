@@ -1,0 +1,15 @@
+---
+
+- name: Wait for 6443 port working
+  wait_for:
+    port: 6443
+    host: "{{ k3s_node_ip }}"
+    delay: 10
+    timeout: 1200
+
+- name: Restart k3s
+  ansible.builtin.systemd_service:
+    name: "{{ ('server' in group_names) | ternary('k3s', 'k3s-agent') }}"
+    state: restarted
+  when:
+    - k3s_installed | bool

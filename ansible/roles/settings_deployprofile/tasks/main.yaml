@@ -1,0 +1,28 @@
+---
+
+- name: "Check deploy profile exists, PROFILE SELECTED: {{ k3s.profile | default('default') }}"
+  stat:
+    path: "{{ playbook_dir }}/profiles/{{ k3s.profile | default('default') }}.yaml"
+  delegate_to: localhost
+  become: false
+  register: profile_file_check
+  run_once: true
+
+- name: "Fail if deploy profile does no exists"
+  fail:
+    msg: "Error, deploy profile {{ playbook_dir }}/profiles/{{ k3s.profile | default('default') }}.yaml dosent exists in compontent"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  when: not profile_file_check.stat.exists
+
+
+- name: "Load profile variables for all hosts"
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/profiles/{{ k3s.profile | default('default') }}.yaml"
+  delegate_to: localhost
+  delegate_facts: true
+  become: false
+  run_once: true
+
+

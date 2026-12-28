@@ -1,0 +1,57 @@
+---
+
+
+- name: Install NFS server for Ubuntu
+  ansible.builtin.apt:
+    name:
+      - nfs-kernel-server
+    state: present
+    update_cache: yes
+    cache_valid_time: 86400
+    lock_timeout: 300
+  when: ansible_facts['os_family'] == "Debian"
+
+
+- name:  Install NFS server for RedHat
+  ansible.builtin.dnf:
+    name:
+      - nfs-utils
+  when:
+    - ansible_facts['os_family'] == 'RedHat'
+
+- name: "Set NFS server directory"
+  ansible.builtin.set_fact:
+    nfs_export_path: "{{ k3s['vms'][inventory_hostname]['k3s']['nfs_dir'] | default('/var/nfs') }}"
+
+
+- name: "Ensure NFS export directory exists"
+  ansible.builtin.file:
+    path: "{{ nfs_export_path }}"
+    state: directory
+    mode: '0777'
+    owner: nobody
+    group: "{{ 'nogroup' if ansible_facts['os_family'] == 'Debian' else 'nobody' }}"
+
+
+
+- name: "Configure /etc/exports for K3s cluster nodes"
+  ansible.builtin.blockinfile:
+    path: /etc/exports
+    marker: "# {mark} ANSIBLE MANAGED BLOCK - K3S NFS EXPORTS"
+    block: |
+      {% for host in groups['cluster'] | default([]) %}
+      {% if k3s['vms'][host]['infra']['state'] != 'absent' %}
+      {{ nfs_export_path }} {{ hostvars['localhost']['ipam_addresses'][host]['ip'] if hostvars['localhost']['ipam_addresses'][host] is defined else k3s['vms'][host]['infra']['nic_ip_address'] }}(rw,sync,no_subtree_check,no_root_squash,insecure)
+      {% endif %}
+      {% endfor %}
+    create: true
+    mode: '0644'
+  notify: Reload NFS exports
+
+
+
+- name: "Ensure NFS service is started and enabled"
+  ansible.builtin.service:
+    name: "{{ 'nfs-kernel-server' if ansible_facts['os_family'] == 'Debian' else 'nfs-server' }}"
+    state: started
+    enabled: true

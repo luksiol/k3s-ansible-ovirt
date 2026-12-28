@@ -1,0 +1,84 @@
+node-ip: "{{ k3s_node_ip }}"
+disable:
+  - servicelb
+  - traefik
+  - local-storage
+{% if hostvars['localhost']['deploy_profile']['gateway_api_deploy_custom_crds'] | default(false) | bool %}
+  - gateway-api-crd
+{% endif %}  
+cluster-cidr: "{{ hostvars['localhost']['deploy_profile']['cluster_cidr'] }}"
+service-cidr: "{{ hostvars['localhost']['deploy_profile']['service_cidr'] }}"
+
+tls-san:
+  - "{{ k3s_node_ip }}"
+  - "{{ inventory_hostname }}"
+  - "{{ k3s.settings.api_hostname }}"
+  - "{{ k3s_api_ip }}"
+
+kube-controller-manager-arg:
+  - "node-cidr-mask-size-ipv4={{ hostvars['localhost']['deploy_profile']['cluster_cidr_node_mask'] }}"
+
+secrets-encryption: {{ k3s.settings['secrets-encryption'] | default(false) }}
+
+{% set k3s_version = hostvars['localhost']['deploy_profile']['k3s_version'] %}
+{% set existing_kubelet_args = k3s['vms'][inventory_hostname].get('k3s', {}).get('kubelet-arg', []) %}
+{% if existing_kubelet_args or k3s_version is version('v1.37.0', '<') %}
+kubelet-arg:
+{% for arg in existing_kubelet_args %}
+  - "{{ arg }}"
+{% endfor %}
+{% if k3s_version is version('v1.37.0', '<') %}
+  - "feature-gates=ClusterTrustBundleProjection=true"
+{% endif %}
+{% endif %}
+
+{% if k3s.settings.network_provider | default('flannel') == 'flannel' %}
+flannel-backend: "{{ k3s.flannel.encapsulation | default('host-gw') }}"
+{% else %}
+flannel-backend: "none"
+disable-network-policy: true
+{% if k3s.settings.network_provider  | default('flannel') == 'cilium' %}
+disable-kube-proxy: true
+{% endif %}
+{% endif %}
+disable-cloud-controller: true
+embedded-registry: true
+
+{% if is_join_node | default(false) | bool %}
+server: "https://{{ k3s_api_ip }}:6443"
+token: "{{ hostvars['localhost']['k3s_token_encoded']['content'] | b64decode | trim }}"
+{% else %}
+{% if k3s.settings.get('datastore', {}).get('type', 'etcd') == 'etcd' %}
+cluster-init: true
+{% endif %}
+{% endif %}
+
+{% if k3s.settings.get('datastore', {}).get('type') == 'database' %}
+datastore-endpoint: "{{ k3s.settings.datastore.connectstring }}"
+{% else %}
+etcd-arg:
+  - "heartbeat-interval=500"
+  - "election-timeout=5000"
+  - "quota-backend-bytes=8589934592"
+{% endif %}
+
+node-label:
+  - "custom-node-env={{ k3s['vms'][inventory_hostname]['cluster'] | replace('/', '-') }}"
+{% if not k3s.settings.get('taint_control_plane', false) %}
+  - "custom-role=worker"
+{% endif %}
+
+kube-apiserver-arg:
+  - "watch-cache=true"
+{% if hostvars['localhost']['deploy_profile']['k3s_version'] is version('v1.37.0', '<') %}
+  - "feature-gates=ClusterTrustBundle=true,ClusterTrustBundleProjection=true"
+{%   if hostvars['localhost']['deploy_profile']['k3s_version'] is version('v1.33.0', '>=') %}
+  - "runtime-config=certificates.k8s.io/v1beta1/clustertrustbundles=true"
+{%   else %}
+  - "runtime-config=certificates.k8s.io/v1alpha1=true"
+{%   endif %}
+{% endif %}
+{% if k3s.settings.audit_enabled | default(false) %}
+  - "audit-log-path=/var/log/k3s_audit.log"
+  - "audit-policy-file=/etc/rancher/k3s/audit-policy.yaml"
+{% endif %}

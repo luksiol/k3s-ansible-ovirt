@@ -1,0 +1,47 @@
+---
+
+- name: "Sysctl Reload"
+  ansible.builtin.command: sysctl --system
+
+- name: "Update CA (Ubuntu/Debian)"
+  ansible.builtin.command: update-ca-certificates
+  listen: "Update CA"
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: "Update CA (RHEL/CentOS/Rocky)"
+  ansible.builtin.command: update-ca-trust extract
+  listen: "Update CA"
+  when: ansible_facts['os_family'] == "RedHat"
+
+
+- name: Restart k3s
+  ansible.builtin.systemd_service:
+    name: "{{ ('server' in group_names) | ternary('k3s', 'k3s-agent') }}"
+    state: restarted
+  listen: "Update CA"
+  when:
+    - "('server' in group_names) | ternary('k3s', 'k3s-agent') in ansible_facts.services"
+
+- name: SSHD Reload
+  ansible.builtin.systemd_service:
+    name: "sshd"
+    state: restarted
+
+- name: Restart chrony
+  ansible.builtin.service:
+    name: "chronyd"
+    state: restarted
+
+- name: Reload NFS exports
+  ansible.builtin.command: exportfs -ra
+  changed_when: true
+
+
+- name: Reboot
+  ansible.builtin.reboot:
+    msg: "Rebot after fstab etc changes"
+    connect_timeout: 5
+    reboot_timeout: 300
+    pre_reboot_delay: 0
+    post_reboot_delay: 10
+    test_command: whoami

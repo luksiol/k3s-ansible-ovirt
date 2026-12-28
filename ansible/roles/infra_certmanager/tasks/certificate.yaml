@@ -1,0 +1,46 @@
+---
+
+- name: "Create/Destroy Certificates certmanager"
+  kubernetes.core.k8s:
+    state: "{{ (k3s.certmanager.state == 'absent') | ternary('absent', cert.state | default('present')) }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-certmanager
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: "{{ cert.name }}"
+        namespace: "{{ cert.namespace | default('gateway-system') }}"
+      spec:
+        secretName: "{{ cert.secret_name | default(cert.name + '-tls-secret') }}"
+        issuerRef:
+          name: "{{ cert.issuer_name }}"
+          kind: ClusterIssuer
+          group: cert-manager.io
+        dnsNames: "{{ cert.dns_names }}"
+  loop: "{{ k3s.certmanager.certificates | default([]) }}"
+  loop_control:
+    loop_var: cert
+    label: "Certificate: {{ cert.name }} ({{ cert.namespace | default('gateway-system') }}) -> {{ cert.issuer_name }}, state: {{ cert.state }}"
+  when: (k3s.certmanager.state == 'present') or (k3s.certmanager.state == 'absent' and certificates_crd_exists)
+
+
+- name: "Destroy generated TLS Secrets during undeploy"
+  kubernetes.core.k8s:
+    wait: true
+    state: absent
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ cert.secret_name | default(cert.name + '-tls-secret') }}"
+        namespace: "{{ cert.namespace | default('gateway-system') }}"
+  loop: "{{ k3s.certmanager.certificates | default([]) }}"
+  loop_control:
+    loop_var: cert
+    label: "Secret: {{ cert.secret_name | default(cert.name + '-tls-secret') }} ({{ cert.namespace | default('gateway-system') }}), state: absent"
+  # Wykonaj to zadanie tylko wtedy, gdy stan główny to 'absent' lub sam certyfikat ma być usunięty
+  when: "k3s.certmanager.state == 'absent' or cert.state | default('present') == 'absent'"

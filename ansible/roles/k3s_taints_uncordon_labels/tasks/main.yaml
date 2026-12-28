@@ -1,0 +1,101 @@
+---
+
+- name: Get nodes information
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: Node
+  register: current_k8s_nodes
+
+
+- name: Reset nodes state ready list
+  ansible.builtin.set_fact:
+    node_status_ready: []
+
+- name: Get nodes state ready
+  ansible.builtin.set_fact:
+    node_status_ready: >-
+      {{ node_status_ready | default({}) | combine({
+           item.metadata.name: (
+             item.status.conditions | default([])
+             | selectattr('type', 'equalto', 'Ready')
+             | map(attribute='status')
+             | first | default('Unknown')
+             | string | lower == 'true'
+           )
+         }) }}
+  loop: "{{ current_k8s_nodes.resources }}"
+  loop_control:
+    label: "{{ item.metadata.name }}"
+  when: current_k8s_nodes.resources is defined
+
+
+- name: Set taint for control-plane if necessary
+  kubernetes.core.k8s_taint:
+    state: "{{ (k3s.settings.taint_control_plane | default(false)) | ternary('present', 'absent') }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "{{ k8s_node_taint }}"
+    taints:
+      - key: node-role.kubernetes.io/control-plane
+        effect: NoSchedule
+  loop: "{{ groups['server'] }}"
+  loop_control:
+    loop_var: k8s_node_taint
+  when:
+    - k3s['vms'][k8s_node_taint]['infra']['state']  != 'absent'
+
+
+- name: Set custom-status
+  kubernetes.core.k8s:
+    state: patched
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Node
+      metadata:
+        name: "{{ item }}"
+        labels:
+          custom-status: "{{ k3s['vms'][item]['infra']['state'] }}"
+  loop: "{{ groups['cluster'] }}"
+  when:
+    - node_status_ready[item] is defined
+
+
+
+- name: Add custom node labels
+  kubernetes.core.k8s:
+    state: patched
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Node
+      metadata:
+        name: "{{ item }}"
+        labels: "{{ present_labels }}"
+  loop: "{{ groups['cluster'] }}"
+  vars:
+    node_labels: "{{ k3s['vms'][item]['k3s']['labels'] | default([]) }}"
+    present_labels: "{{ node_labels | selectattr('state', 'equalto', 'present') | items2dict(key_name='name', value_name='value') }}"
+  when:
+    - k3s['vms'][item]['infra']['state'] != 'absent'
+    - k3s['vms'][item]['k3s']['labels'] is defined
+    - k3s['vms'][item]['k3s']['labels'] | length > 0
+
+- name: Delete custom node labels
+  kubernetes.core.k8s:
+    state: patched
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Node
+      metadata:
+        name: "{{ item }}"
+        labels: "{{ absent_labels }}"
+  loop: "{{ groups['cluster'] }}"
+  vars:
+    node_labels: "{{ k3s['vms'][item]['k3s']['labels'] | default([]) }}"
+    absent_list: "{{ node_labels | selectattr('state', 'equalto', 'absent') }}"
+    absent_labels: "{{ dict(absent_list | map(attribute='name') | zip_longest([], fillvalue=none)) }}"
+  when:
+    - k3s['vms'][item]['infra']['state'] != 'absent'
+    - k3s['vms'][item]['k3s']['labels'] is defined
+    - k3s['vms'][item]['k3s']['labels'] | length > 0

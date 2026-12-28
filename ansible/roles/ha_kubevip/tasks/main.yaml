@@ -1,0 +1,71 @@
+---
+
+- name: Set KubeVip workers state
+  ansible.builtin.set_fact:
+    kubevip_workers_state: "{{ (k3s.settings.workload_lb == 'kubevip') | ternary('present', 'absent') }}"
+
+
+- name: Set VIP IP
+  ansible.builtin.set_fact:
+    k3s_api_ip: "{{ ipam_addresses[k3s.settings.api_hostname]['ip'] if ipam_addresses[k3s.settings.api_hostname] is defined else k3s.settings.api_vip }}"
+    
+
+- name: Set Workload VIP IP
+  ansible.builtin.set_fact:
+    k3s_workload_ip: "{{ ipam_addresses['workload-' ~ k3s.settings.cluster_name]['ip'] if ipam_addresses['workload-' ~ k3s.settings.cluster_name] is defined else k3s.settings.workload_vip }}"
+
+
+- name: "Configure Kube-VIP BGP ConfigMap"
+  kubernetes.core.k8s:
+    apply: true
+    server_side_apply:
+      field_manager: ansible-kubevip
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: kubevip-bgp-config
+        namespace: kube-system
+      data:
+        config.yaml: |
+          peers:
+            - peerAddress: "{{ k3s.settings.bgp.peer_ip }}"
+              peerAS: {{ k3s.settings.bgp.peer_as }}
+              myAS: {{ k3s.settings.bgp.peer_as }}
+              bgpPass: ""
+  when: k3s.settings.api_ha_mode == 'bgp' or k3s.settings.workload_ha_mode == 'bgp'
+
+
+- name: Get RBAC manifest for Kube-VIP
+  ansible.builtin.uri:
+    url: https://kube-vip.io/manifests/rbac.yaml
+    return_content: true
+  register: kube_vip_rbac_content
+  changed_when: false
+
+
+- name: "Deploy RBAC + DaemonSet Kube-VIP - API VIP"
+  kubernetes.core.k8s:
+    apply: true
+    server_side_apply:
+      field_manager: ansible-kubevip
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    definition: |
+      {{ kube_vip_rbac_content.content }}
+      ---
+      {{ lookup('template', 'templates/kube_vip_api.yaml.j2') }}
+
+
+
+- name: "Ensure DaemonSet Kube-VIP - Workers VIP is {{ kubevip_workers_state }}"
+  kubernetes.core.k8s:
+    state: "{{ kubevip_workers_state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-kubevip
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition: |
+      {{ lookup('template', 'templates/kube_vip_workers.yaml.j2') }}

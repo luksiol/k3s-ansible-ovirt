@@ -1,0 +1,153 @@
+# This deploy K3s with KubeVIP with permit_root_login, update on create and /var expand when resize disk
+k3s:
+  profile: "k3s-1.37"
+  settings:
+    cluster_name: "demo"  # Cluster name used in fluentbit and IPAM if using - should be uniqe for IPAM subnet if using
+    api_hostname: "k3s-{{ k3s.settings.cluster_name }}-api.internal"
+    api_vip: "192.168.122.124"
+    api_ha_mode: 'l2'   # [ bgp | l2 ] if bgp, configure bgp, if other option configure kube_vip with l2, calico BGP dropped so stay with kubevip
+    workload_vip: "192.168.122.125"
+    workload_lb: "kubevip" # [ metallb | kubevip | cilium ] # Calico dropped, metallb/kubevip works with flannel. Metallb and kubevip together can't use bgp when taint control-plane is false, when network_provider is cilium we can use cilium as l2
+    workload_ha_mode: 'l2'   # [ l2 | bgp ] bgp works only with kubevip and metallb
+
+  traefik:
+    enabled: true  # Enabled true will include role        INFO: Gateway need traefik and eso
+    state: present  # State will install or uninstall
+  gateway:
+    enabled: true
+    state: present
+  eso:
+    enabled: true
+    state: present
+    kubernetes_local:      # Kubernetes provider for local certs
+      enabled: true
+      state: present
+      interval: "5m"  # refreshInterval in ExternalSecret for all local secrets
+      secrets:
+        - name: "internal" # CI/CD variable named SECRET_ESO_<name>, only <name> put here
+          add_to_gateway:
+            state: present
+            wildcard: true
+          namespace: "gateway-system"    # gateway-system is default if not specified
+  flux_operator:       # CI/CD flux_user_token, only one repo, another we add via flux gitops
+    enabled: true
+    state: present
+    repos:
+      - name: main
+        state: present
+        sops: present
+        interval: 60m
+        namespace: false
+        prune: true
+        kind: GitRepository
+        create_kustomization: true  # Create kustomization or this repo
+        url: "https://github.com/luksiol/k3s-sample-flux.git"
+        ref: "main"
+        path: "./env-vmware-pvc-and-nfs-static-only"
+        auth_type: false  # If true CD/CD Var: FLUX_repo_token_main3
+  vmware_csi:
+    enabled: true
+    state: present            # TODO
+    cluster: env1             # type connection name !!!!!!!! ONLY ONE ENV FOR ALL STORAGE_CLASSES
+  nfs_csi:
+    enabled: true
+    state: present
+  fluxcli:
+    enabled: true
+    state: present
+
+
+
+  vmware:
+    vms_comment: "My K3s {{ k3s.settings.cluster_name }}"  # comment passed to Vmware when every VM created
+    clusters:
+      env1:                         # Pass VMWARE_connection_string_env3 to CI/CD vars
+        insecure: true               # use ca or not
+        datacenter: "mydc1"
+        cluster: "mycluster1"
+        datastore: "DatastoreLocal"         
+        folder: "K3s/packer"                # Target folder should exists
+        template_folder: "Templates/K3s"                # Folder should exists
+        disk_provisioning: thin
+
+
+  vms_settings:
+    deploy_timeout: 1500        # How long wait for deploy VMS/clone, not for detach and stop (hardcoded)
+    permit_root_login_ssh: true
+    update_on_create: true
+    timezone: "Europe/Warsaw"
+
+  vms:
+    "k3s-{{ k3s.settings.cluster_name }}-01.internal":
+      cluster: vmware/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ubuntu26-template"
+        memory: "3GiB"
+        cpu_cores: 4
+        disk_size: '49GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.122.126"
+        nic_gateway: "192.168.122.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "VM Network"  #VLAN NAME vnic_profiles in Ovirt
+        dns_servers:
+          - "192.168.122.1"
+      k3s:
+        role: "server"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}-02.internal":
+      cluster: vmware/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ol9-uek-template"
+        memory: "3GiB"
+        cpu_cores: 4
+        disk_size: '49GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.122.127"
+        nic_gateway: "192.168.122.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "VM Network"  #VLAN NAME vnic_profiles in Ovirt
+        dns_servers:
+          - "192.168.122.1"
+      k3s:
+        role: "server"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}-03.internal":
+      cluster: vmware/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ol10-uek-template"
+        memory: "3GiB"
+        cpu_cores: 4
+        disk_size: '49GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.122.128"
+        nic_gateway: "192.168.122.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "VM Network"  #VLAN NAME vnic_profiles in Ovirt
+        dns_servers:
+          - "192.168.122.1"
+      k3s:
+        role: "server"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}-nfs.internal":
+      cluster: vmware/env1   # type ovirt / connection name
+      infra:
+        state: "running"
+        template_name: "k3s-ubuntu26-template"
+        memory: "3GiB"
+        disk_size: "35GiB"
+        cpu_cores: 2
+        nic_name: eth0
+        nic_ip_address: "192.168.122.129"
+        nic_gateway: "192.168.122.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "VM Network"
+        dns_servers:
+          - "192.168.122.1"
+      k3s:
+        role: "nfs"  #server / agent /nfs 
+        nfs_on_dedicated_disk: true
+        #nfs_dir: /mynfs      # used only when using role nfs, only one nfs server for entire cluster, default path: /var/nfs if omit

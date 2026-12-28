@@ -1,0 +1,19 @@
+---
+
+- name: Gather facts on existing nodes
+  ansible.builtin.setup:
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+
+
+- name: Set KUBECONFIG in .bashrc for user root
+  ansible.builtin.lineinfile:
+    path: /root/.bashrc
+    line: 'export KUBECONFIG=/etc/rancher/k3s/k3s.yaml'
+    regexp: '^export KUBECONFIG='
+    create: true
+    mode: '0644'
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+
+

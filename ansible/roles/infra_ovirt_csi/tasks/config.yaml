@@ -1,0 +1,46 @@
+---
+
+
+
+- name: "Ensure OvirtCSI Secret is {{ k3s.ovirt_csi.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.ovirt_csi.state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-ovirt
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "ovirt-csi-creds-{{ k3s.ovirt_csi.cluster }}"
+        namespace: "ovirt-csi-system"
+      type: Opaque
+      stringData:
+        ovirt_url: "{{ ovirt_clusters[k3s.ovirt_csi.cluster]['conn'] | regex_replace('^(https?://)[^@]+@(.*)$', '\\1\\2') }}"
+        ovirt_username: "{{ ovirt_clusters[k3s.ovirt_csi.cluster]['conn'] | regex_search('://([^:]+):', '\\1') | first | urldecode }}"
+        ovirt_password: "{{ ovirt_clusters[k3s.ovirt_csi.cluster]['conn'] | regex_search(':([^:]+)@', '\\1') | first | urldecode }}"
+        ovirt_insecure: "{{ k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['insecure'] | default(false) | string }}"
+
+
+
+
+- name: "Ensure ConfigMap CA OvirtCSI is {{ k3s.ovirt_csi.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.ovirt_csi.state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-ovirt
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: "ovirt-csi-ca-{{ k3s.ovirt_csi.cluster }}.crt"
+        namespace: "ovirt-csi-system"
+      data:
+        ca.crt: "{{ k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['ca'] }}"
+  when:
+    - k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['ca'] is defined
+    - k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['ca'] != false
+

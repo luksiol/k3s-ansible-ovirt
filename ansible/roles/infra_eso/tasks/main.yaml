@@ -1,0 +1,34 @@
+---
+
+- name: Check CRDs exists
+  ansible.builtin.include_tasks: check_crds.yaml
+
+
+- name: Eso secrets from CI/CD Undeploy
+  ansible.builtin.include_tasks: kubernetes_local_from_cicd.yaml
+  when:
+    - (k3s.eso.kubernetes_local.state | default('absent')) == 'absent' or k3s.eso.state == 'absent'
+    - k3s.eso.kubernetes_local.enabled | default(false)
+
+- name: Eso openbao Udeploy
+  ansible.builtin.include_tasks: openbao.yaml
+  when:
+    - (k3s.eso.openbao.state | default('absent')) == 'absent' or k3s.eso.state == 'absent'
+    - k3s.eso.openbao.enabled | default(false)
+
+
+- name: Eso
+  ansible.builtin.include_tasks: eso.yaml
+
+
+- name: Eso secrets from CI/CD Deploy
+  ansible.builtin.include_tasks: kubernetes_local_from_cicd.yaml
+  when:
+    - (k3s.eso.kubernetes_local.state | default('absent')) == 'present' or k3s.eso.state == 'present'
+    - k3s.eso.kubernetes_local.enabled | default(false)
+
+- name: Eso openbao Deploy
+  ansible.builtin.include_tasks: openbao.yaml
+  when:
+    - (k3s.eso.openbao.state | default('absent')) == 'present' or k3s.eso.state == 'present'
+    - k3s.eso.openbao.enabled | default(false)

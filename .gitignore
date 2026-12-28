@@ -1,0 +1,7 @@
+#Cache if running in local mode, for helm etc
+.cache/
+.packer/
+deploy-local*/
+**/.helm/
+**/.cache/
+ansible.log

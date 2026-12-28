@@ -1,0 +1,62 @@
+---
+
+- name: "Install Calico CRDs"
+  kubernetes.core.k8s:
+    apply: true
+    server_side_apply:
+      field_manager: ansible-net
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: present
+    src: "{{ item.url }}"
+  loop:
+    - { name: "Calico CRD", url: "https://raw.githubusercontent.com/projectcalico/calico/v{{ deploy_profile.calico_chart_version }}/manifests/v1_crd_projectcalico_org.yaml" }
+  loop_control:
+    label: "{{ item.name }}"
+
+
+- name: "Wait for Calico CRDs installation"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: ippools.crd.projectcalico.org
+  register: crd_status
+  until: crd_status.resources | length > 0
+  retries: 12
+  delay: 5
+
+
+
+- name: "Install Helm repo for calico"
+  kubernetes.core.helm_repository:
+    name: projectcalico
+    repo_url: "https://docs.tigera.io/calico/charts"
+
+- name: "Install Calico via Helm Chart"
+  kubernetes.core.helm:
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: calico
+    chart_ref: projectcalico/tigera-operator
+    chart_version: "v{{ deploy_profile.calico_chart_version }}"
+    release_namespace: tigera-operator
+    create_namespace: true
+    wait: true
+    timeout: "10m"
+    values:
+
+      installation:
+        cni:
+          type: Calico
+        calicoNetwork:
+          bgp: Enabled   # Default Enabled, but we don't need
+          linuxDataplane: "{{ k3s.calico. | default('Nftables')  }}"
+          ipPools:
+            - blockSize: "{{ deploy_profile.cluster_cidr_node_mask }}"
+              cidr: "{{ deploy_profile.cluster_cidr }}"
+              encapsulation: "{{ k3s.calico.encapsulation | default('None') }}"
+              natOutgoing: Enabled
+              nodeSelector: "all()"
+        controlPlaneReplicas: 1  # TO DO
+        controlPlaneNodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+
+

@@ -1,0 +1,132 @@
+- name: Packer Ovirt
+  hosts: localhost
+  become: false
+  gather_facts: true
+  connection: local
+  vars:
+    image_path: "/packer/build-{{ os_type }}/output-{{ os_type }}-ovirt/{{ os_type }}-ovirt-base.qcow2"
+    poll_interval: 30        # co ile sekund sprawdzac postep
+    upload_timeout: 7200     # maksymalny czas uploadu w sekundach
+    progress_total: virtual  # mianownik procentu: virtual (virtual-size z qemu-img, zgodne z GUI oVirta) lub file (rozmiar pliku)
+    progress_debug: false    # true = wypisuj surowy obiekt transferu z API
+  tasks:
+    - name: Login logout upload template
+      block:
+        - name: Check file to upload exists
+          ansible.builtin.stat:
+            path: "{{ image_path }}"
+          register: info_file
+          failed_when: not info_file.stat.exists
+
+        - name: Read qcow2 info
+          ansible.builtin.command: "qemu-img info --output=json {{ image_path }}"
+          register: qemu_info
+          changed_when: false
+          failed_when: false
+
+        - name: Set progress data
+          ansible.builtin.set_fact:
+            image_virtual_size: "{{ ((qemu_info.stdout | from_json)['virtual-size'] if qemu_info.rc == 0 else 0) | int }}"
+            progress_total_bytes: >-
+              {{ ((qemu_info.stdout | from_json)['virtual-size'] if (progress_total == 'virtual' and qemu_info.rc == 0)
+                  else info_file.stat.size) | int }}
+            progress_total_real_bytes: >-
+              {{ info_file.stat.size | int }}
+
+        - name: Show sizes
+          ansible.builtin.debug:
+            msg: "file: {{ (info_file.stat.size / 1024 / 1024) | round(0) | int }} MiB, virtual: {{ (image_virtual_size | int / 1024 / 1024) | round(0) | int }} MiB, denominator ({{ progress_total }}): {{ (progress_total_bytes | int / 1024 / 1024) | round(0) | int }} MiB"
+
+        - name: Login to Ovirt
+          ovirt.ovirt.ovirt_auth:
+            url: "{{ ovirt_url }}"
+            username: "{{ ovirt_user }}"
+            password: "{{ ovirt_password }}"
+            insecure: "{{ ovirt_insecure }}"
+
+        - name: Starting upload image
+          ansible.builtin.debug:
+            msg: "Starting upload image (file: {{ (info_file.stat.size / 1024 / 1024 / 1024) | round(2) }} GiB, virtual disk: {{ (image_virtual_size | int / 1024 / 1024 / 1024) | round(2) }} GiB)"
+
+        - name: "Upload qcow2 (async) - {{ template_name }}_boot"
+          ovirt.ovirt.ovirt_disk:
+            auth: "{{ ansible_facts['ovirt_auth'] }}"
+            name: "{{ template_name }}_boot"
+            storage_domain: "{{ storage_domain_name }}"
+            upload_image_path: "{{ image_path }}"
+            format: cow
+            sparse: true
+            bootable: true
+            interface: virtio_scsi
+            #size: 20GiB
+            force: false
+            wait: true
+          async: "{{ upload_timeout }}"
+          poll: 0
+          register: upload_job
+
+        - name: Gather disk information
+          ovirt.ovirt.ovirt_disk_info:
+            auth: "{{ ansible_facts['ovirt_auth'] }}"
+            pattern: "name={{ template_name }}_boot"
+          register: disk_info
+          until: disk_info.ovirt_disks | length > 0
+          retries: 5
+          delay: 5
+
+        - name: Save disk ID
+          ansible.builtin.set_fact:
+            uploaded_disk_id: "{{ disk_info.ovirt_disks[0].id }}"
+
+        - name: Init upload state
+          ansible.builtin.set_fact:
+            upload_done: false
+            upload_check: 0
+            max_checks: "{{ (upload_timeout // poll_interval) | int }}"
+
+        - name: Monitor upload progress
+          ansible.builtin.include_tasks: upload_progress_ovirt.yaml
+
+        - name: Fail when upload did not finish in time
+          ansible.builtin.fail:
+            msg: "Upload not finished after {{ upload_timeout }}s"
+          when: not upload_done
+
+
+        - name: "Create VM from uploaded disk - {{ template_name }}-source"
+          ovirt.ovirt.ovirt_vm:
+            auth: "{{ ansible_facts['ovirt_auth'] }}"
+            name: "{{ template_name }}-source"
+            cluster: "{{ cluster_name }}"
+            memory: 4GiB
+            cpu_cores: 2
+            operating_system: "{{ ovirt_os | default('other_linux', true) }}"
+            bios_type: q35_ovmf
+            disks:
+              - name: "{{ template_name }}_boot"
+                bootable: true
+                interface: virtio_scsi
+            state: present
+            wait: true
+
+        - name: "Create template from VM - {{ template_name }}"
+          ovirt.ovirt.ovirt_template:
+            auth: "{{ ansible_facts['ovirt_auth'] }}"
+            name: "{{ template_name }}"
+            vm: "{{ template_name }}-source"
+            state: present
+            wait: true
+
+        - name: "Remove source VM - {{ template_name }}-source"
+          ovirt.ovirt.ovirt_vm:
+            auth: "{{ ansible_facts['ovirt_auth'] }}"
+            name: "{{ template_name }}-source"
+            state: absent
+            wait: true    
+
+      always:
+        - name: Logout from Ovirt
+          ovirt.ovirt.ovirt_auth:
+            state: absent
+            ovirt_auth: "{{ ansible_facts['ovirt_auth'] }}"
+            

@@ -1,0 +1,233 @@
+# This deploy K3s with KubeVIP with permit_root_login
+k3s:
+  profile: "k3s-1.37"
+  settings:
+    cluster_name: "demo"  # Cluster name used in fluentbit and IPAM if using - should be uniqe for IPAM subnet if using
+    api_hostname: "k3s-demo.internal"
+    api_vip: "192.168.230.124"
+    api_ha_mode: 'l2'   # [ bgp | l2 ] if bgp, configure bgp, if other option configure kube_vip with l2, calico BGP dropped so stay with kubevip
+    workload_vip: "192.168.230.125"
+    workload_lb: "kubevip" # [ metallb | kubevip | cilium ] # Calico dropped, metallb/kubevip works with flannel. Metallb and kubevip together can't use bgp when taint control-plane is false, when network_provider is cilium we can use cilium as l2
+    workload_ha_mode: 'l2'   # [ l2 | bgp ] bgp works only with kubevip and metallb
+    taint_control_plane: true
+
+  upgrade_plans:
+    enabled: true
+    state: present
+  traefik:
+    enabled: true  # Enabled true will include role        INFO: Gateway need traefik and eso
+    state: present  # State will install or uninstall
+  gateway:
+    enabled: true
+    state: present
+  eso:
+    enabled: true
+    state: present
+    kubernetes_local:      # Kubernetes provider for local certs
+      enabled: true
+      state: present
+      interval: "5m"  # refreshInterval in ExternalSecret for all local secrets
+      secrets:
+        - name: "internal" # CI/CD variable named SECRET_ESO_<name>, only <name> put here
+          add_to_gateway:
+            state: present
+            wildcard: true
+          namespace: "gateway-system"    # gateway-system is default if not specified
+  flux_operator:       # CI/CD flux_user_token, only one repo, another we add via flux gitops
+    enabled: true
+    state: present
+    repos:
+      - name: main
+        state: present
+        sops: present
+        interval: 60m
+        namespace: false
+        prune: true
+        kind: GitRepository
+        create_kustomization: true  # Create kustomization or this repo
+        url: "https://github.com/luksiol/k3s-sample-flux.git"
+        ref: "main"
+        path: "./env-ovirt-pvc-and-nfs"
+        auth_type: false  # If true CD/CD Var: FLUX_repo_token_main3
+  ovirt_csi:                   # Ovirt csi have hardcoded csi.ovirt.org driver name in containers, and doesn't support toplogy/zoning too
+    enabled: true              # I leave possiblity to define diffrent storage class for each cluster but DON'T EVEN TRY THIS RIGHT NOW!
+    state: present             # But ovirt-plugins is running on nodeselectors topology, so can run two ovirt envs, and add spec to 
+    cluster: env1              # type connection name !!!!!!!! ONLY ONE ENV FOR ALL STORAGE_CLASSES
+    description_controler:     # This is custom small deployment to sync ovirt PVC in Ovirt Virtualization descriptions to identify it
+      state: present
+      prefix: "K3s {{ k3s.settings.cluster_name }}"
+      mode: "description"  # [ description | description_with_labels | labels ]
+      interval: "30m"          # For tests
+    storage_classes:           # apps which PVC requests to bound specific hosts.
+      - name: ovirt-nvme      
+        domain: v7000-31_nvme
+        policy: Retain
+        binding: WaitForFirstConsumer
+        default: false
+        state: present
+  nfs_csi:
+    enabled: true
+    state: present
+    storage_classes:
+      - name: nfs-builtin-rwx
+        type: builtin
+        binding: WaitForFirstConsumer
+        policy: Retain
+        default: true
+        share: '/mynfs'
+        state: present
+
+
+  ovirt:
+    vms_comment: "My K3s {{ k3s.settings.cluster_name }}"  # comment passed to Ovirt when every VM when created
+    clusters:
+      env1:                         # Pass OVIRT_connection_string_env1 to CI/CD vars
+        insecure: true             # use ca or not
+        storage_domain: 'v7000-31_nvme'  #Target storage domain
+        cluster: "Cluster01"
+
+  vms_settings:
+    deploy_timeout: 1500        # How long wait for deploy VMS/clone, not for detach and stop (hardcoded)
+    permit_root_login_ssh: true
+
+
+  vms:
+
+    # special role for only one server to be as nfs server, if this server is
+    # present we can use in type=builtin in nfs_csi, this case is for more
+    # data secure and simplicity backup and maintain, just using separate vm as
+    # nfs server, disk_size if nfs_on_dedicated_disk: true wil expand
+    # nfs_dir (default /var/nfs)
+    "k3s-{{ k3s.settings.cluster_name }}-nfs.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"
+        template_name: "k3s-ubuntu26-template"
+        memory: "8GiB"
+        disk_size: "52GiB"
+        cpu_cores: 2
+        nic_name: eth0
+        nic_ip_address: "192.168.230.194"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "nfs"  #server / agent /nfs 
+        nfs_on_dedicated_disk: true
+        nfs_dir: /mynfs      # used only when using role nfs, only one nfs server for entire cluster, default path: /var/nfs if omit
+
+
+    "k3s-{{ k3s.settings.cluster_name }}01.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ubuntu26-template"
+        memory: "12GiB"
+        cpu_cores: 8
+        disk_size: '50GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.230.126"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "server"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}02.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ol9-uek-template"
+        memory: "12GiB"
+        cpu_cores: 8
+        disk_size: '46GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.230.127"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "server"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}03.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ubuntu26-template"
+        memory: "12GiB"
+        cpu_cores: 8
+        disk_size: '45GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.230.128"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "server"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}04.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ubuntu26-template"
+        memory: "12GiB"
+        cpu_cores: 8
+        disk_size: '45GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.230.129"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "agent"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}05.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ubuntu26-template"
+        memory: "12GiB"
+        cpu_cores: 8
+        disk_size: '45GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.230.196"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "agent"  #server / agent
+
+    "k3s-{{ k3s.settings.cluster_name }}06.internal":
+      cluster: ovirt/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ubuntu26-template"
+        memory: "12GiB"
+        cpu_cores: 8
+        disk_size: '49GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.230.197"
+        nic_gateway: "192.168.230.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "MY-NETWORK"
+        dns_servers:
+          - "192.168.230.121"
+      k3s:
+        role: "agent"  #server / agent        
+
+
+
+        
+        

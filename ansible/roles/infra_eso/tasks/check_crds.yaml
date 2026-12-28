@@ -1,0 +1,17 @@
+---
+
+- name: Check CRD ClusterSecretStore exists
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: clustersecretstores.external-secrets.io
+  register: cstore_crd_check
+
+- name: Check CRD ExternalSecret exists
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: externalsecrets.external-secrets.io
+  register: esecret_crd_check
+
+

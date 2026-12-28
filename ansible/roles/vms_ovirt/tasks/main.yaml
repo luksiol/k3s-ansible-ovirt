@@ -1,0 +1,43 @@
+---
+
+
+- name: Get ovirt Envs
+  ansible.builtin.set_fact:
+    ovirt_clusters: >-
+      {{
+        ovirt_clusters | default([]) + [
+          {
+            'name': item.key,
+            'conn': lookup('ansible.builtin.env', 'OVIRT_connection_' ~ item.key) | mandatory,
+            'url': item.value.url | default(omit),
+            'username': item.value.username | default(omit)
+          }
+        ]
+      }}
+  loop: "{{ (k3s.ovirt.clusters | default({})) | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - k3s.ovirt.clusters is defined
+
+- name: "Reset VMs list with changed disks"
+  ansible.builtin.set_fact:
+    vms_ovirt_with_changed_disks: []
+
+- name: "Reset nfsdata disks"
+  ansible.builtin.set_fact:
+    nfs_disks: {}
+
+- name: Manage VMs by env list
+  ansible.builtin.include_tasks: ovirt_env.yaml
+  vars:
+    ovirt_connection_string: "{{ ovirt_env['conn'] }}"
+    env_name: "{{ ovirt_env['name'] }}"
+  loop: "{{ ovirt_clusters | default([]) }}"
+  loop_control:
+    loop_var: "ovirt_env"
+    label: "{{ ovirt_env.name }}"
+  when:
+    - ovirt_clusters is defined
+    - ovirt_clusters | length > 0
+

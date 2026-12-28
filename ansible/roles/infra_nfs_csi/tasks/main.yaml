@@ -1,0 +1,24 @@
+---
+
+- name: Ovirt CSI StorageClass Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - storageclass.yaml
+    - driver.yaml
+    - internal_stateful.yaml
+    - internal_pvc.yaml
+    - namespace.yaml
+  when:
+    - k3s.nfs_csi.state == 'absent'
+
+
+- name: Ovirt CSI StorageClass Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - internal_pvc.yaml
+    - internal_stateful.yaml
+    - driver.yaml
+    - storageclass.yaml
+  when:
+    - k3s.nfs_csi.state == 'present'

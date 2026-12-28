@@ -1,0 +1,9 @@
+---
+
+- name: "Ensure Namespace for System Upgrade Controller is {{ k3s.upgrade_plans.state }}"
+  kubernetes.core.k8s:
+    state: "{{ k3s.upgrade_plans.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: upgrade-plans-system
+    api_version: v1
+    kind: Namespace

@@ -1,0 +1,94 @@
+---
+
+- name: "Check port 6443 on first working server"
+  ansible.builtin.wait_for:
+    host: "{{ ipam_addresses[item]['ip'] if ipam_addresses[item] is defined else k3s['vms'][item]['infra']['nic_ip_address'] }}"
+    port: 6443
+    state: started
+    timeout: 3
+    delay: 0
+  register: kube_api_check
+  failed_when: false
+  run_once: true
+  loop: "{{ groups['server'] }}"
+  when:
+    - k3s['vms'][item]['infra']['state'] != 'absent'
+  loop_control:
+    break_when: "kube_api_check.state is defined and kube_api_check.state == 'started'"
+
+- name: "Set fact working server with control-plane"
+  ansible.builtin.set_fact:
+    working_master: "{{ kube_api_check.results[-1].item }}"
+  run_once: true
+  when: kube_api_check.results is defined and kube_api_check.results[-1].state | default('') == 'started'
+
+- name: "Set fact working server with control-plane ip"
+  ansible.builtin.set_fact:
+    working_master_ip: "{{ ipam_addresses[working_master]['ip'] if ipam_addresses[working_master] is defined else k3s['vms'][working_master]['infra']['nic_ip_address'] }}"
+  run_once: true
+  when: kube_api_check.results is defined and kube_api_check.results[-1].state | default('') == 'started'
+
+
+
+- name: "Stop if no control-plane works"
+  ansible.builtin.fail:
+    msg: "Can't get any working control-plane"
+  when:
+    - working_master is not defined
+    - not allow_fail | default(false) | bool
+
+
+- name: "Check Api works on 6443, readyz has to return 401"
+  ansible.builtin.uri:
+    url: "https://{{ working_master_ip }}:6443/readyz"
+    method: GET
+    validate_certs: false
+    status_code:
+      - 200
+      - 401
+    timeout: 3
+  register: kube_api_check
+  until: kube_api_check.status is defined and kube_api_check.status in [200, 401]
+  retries: 3
+  delay: 2
+  run_once: true
+  when:
+    - working_master is defined
+
+
+- name: "Get k3s.yaml file from working control-plane via SSH to runner"
+  ansible.builtin.fetch:
+    src: /etc/rancher/k3s/k3s.yaml
+    dest: "{{ kubeconfig_path }}"
+    flat: true
+  changed_when: false
+  delegate_to: "{{ working_master | default('localhost') }}"
+  become: true
+  connection: ssh
+  when:
+    - working_master is defined
+    - fetch_data | default(true) | bool
+
+- name: "Replace in k3s.yaml file localhost address as VIP"
+  ansible.builtin.replace:
+    path: "{{ kubeconfig_path }}"
+    regexp: '127\.0\.0\.1'
+    replace: "{{ working_master_ip }}"
+  changed_when: false
+  diff: false
+  when:
+    - working_master is defined
+    - fetch_data | default(true) | bool
+
+
+- name: "Get node-token join from working control-plane"
+  ansible.builtin.slurp:
+    src: /var/lib/rancher/k3s/server/node-token
+  register: k3s_token_encoded
+  delegate_to: "{{ working_master | default('localhost') }}"
+
+  become: true
+  connection: ssh
+  when:
+    - working_master is defined
+    - fetch_data | default(true) | bool

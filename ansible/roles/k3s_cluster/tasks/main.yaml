@@ -1,0 +1,41 @@
+---
+
+- name: Check K3s installed
+  ansible.builtin.import_tasks: check_k3s_installed.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+
+
+- name: Set VIP IP
+  ansible.builtin.set_fact:
+    k3s_api_ip: "{{ hostvars['localhost']['ipam_addresses'][k3s.settings.api_hostname]['ip'] if hostvars['localhost']['ipam_addresses'][k3s.settings.api_hostname] is defined else k3s.settings.api_vip }}"
+
+
+- name: Set node IP
+  ansible.builtin.set_fact:
+    k3s_node_ip: "{{ hostvars['localhost']['ipam_addresses'][inventory_hostname]['ip'] if hostvars['localhost']['ipam_addresses'][inventory_hostname] is defined else k3s['vms'][inventory_hostname]['infra']['nic_ip_address'] }}"
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] != 'absent'
+
+- name: Server Init
+  ansible.builtin.import_tasks: server_init.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - inventory_hostname == groups['server'][0]
+    - mode is defined and (mode == 'serverinit' or mode == 'init')
+
+
+- name: Server Join
+  ansible.builtin.import_tasks: server_join.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - inventory_hostname in groups['server']
+    - mode is defined and (mode == 'serverjoin' or mode == 'join')
+
+- name: Agent Join
+  ansible.builtin.import_tasks: agent_join.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] == 'running'
+    - inventory_hostname in groups['agent']
+    - mode is defined and (mode == 'agentjoin' or mode == 'join')
+

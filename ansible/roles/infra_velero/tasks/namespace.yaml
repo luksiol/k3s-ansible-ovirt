@@ -1,0 +1,13 @@
+---
+
+- name: "Ensure Velero namespace is {{ k3s.velero.state }}"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ k3s.velero.state }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: velero-system
+
+

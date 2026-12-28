@@ -1,0 +1,104 @@
+---
+
+
+- name: "Create/Destroy Flux Repo"
+  kubernetes.core.k8s:
+    state: "{{ required_state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      - apiVersion: source.toolkit.fluxcd.io/v1
+        kind: "{{ fluxrepo.kind }}"
+        metadata:
+          name: "flux-repo-{{ fluxrepo.name }}"
+          namespace: flux-system
+        spec:
+          interval: "{{ fluxrepo.interval | default('60m') }}"
+          url: "{{ fluxrepo.url }}"
+          ref:
+            branch: "{{ fluxrepo.ref }}"
+          #secretRef:
+            #name: "repo-deploy-token-{{ fluxrepo.name }}"
+          secretRef: "{{ {'name': 'repo-deploy-' ~ fluxrepo.name} if (fluxrepo.auth_type | default(false) or fluxrepo.ca | default(false)) else omit }}"
+  vars:
+    required_state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else fluxrepo.state }}"
+  loop: "{{ k3s.flux_operator.repos }}"
+  loop_control:
+    loop_var: fluxrepo
+    label: "Repo: {{ fluxrepo.name }} state: {{ required_state }}"
+  when: (k3s.flux_operator.state == 'present') or (k3s.flux_operator.state == 'absent' and gitrepo_crd_exists)
+
+
+
+
+- name: "Create/Destroy Flux target namespace"
+  kubernetes.core.k8s:
+    state: "{{ required_state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ fluxrepo.namespace }}"
+  vars:
+    required_state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else (fluxrepo.state | default('present')) }}"
+  loop: "{{ k3s.flux_operator.repos }}"
+  loop_control:
+    loop_var: fluxrepo
+    label: "Namespace: {{ fluxrepo.namespace | default('none') }} state: {{ required_state }}"
+  when:
+    - fluxrepo.namespace is defined 
+    - fluxrepo.namespace | string | lower != 'false' 
+    - fluxrepo.namespace | string | trim != ''
+    - (k3s.flux_operator.state == 'present') or (k3s.flux_operator.state == 'absent')
+
+
+
+
+- name: "Create/Destroy Flux Kustomization"
+  kubernetes.core.k8s:
+    state: "{{ required_state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-fluxoperator
+    definition:
+      - apiVersion: kustomize.toolkit.fluxcd.io/v1
+        kind: Kustomization
+        metadata:
+          name: "flux-sync-{{ fluxrepo.name }}"
+          namespace: flux-system
+        spec:
+          interval: "{{ fluxrepo.interval | default('60m') }}"
+          path: "{{ fluxrepo.path }}"
+          prune: "{{ fluxrepo.prune | bool if (fluxrepo.prune is defined and fluxrepo.prune | string | lower != 'false' and fluxrepo.prune | string | trim != '') else false }}"
+          targetNamespace: "{{ fluxrepo.namespace if (fluxrepo.namespace is defined and fluxrepo.namespace | string | lower != 'false' and fluxrepo.namespace | string | trim != '') else omit }}"
+          sourceRef:
+            kind: GitRepository
+            name: "flux-repo-{{ fluxrepo.name }}"
+          commonMetadata:
+            labels:
+              cluster: "{{ k3s.settings.cluster_name }}"
+          decryption: "{{ {
+            'provider': 'sops',
+            'secretRef': {
+              'name': 'sops-age-' + fluxrepo.name
+            }
+          } if (fluxrepo.sops is defined and fluxrepo.sops == 'present') else omit }}"
+  vars:
+    required_state: "{{ 'absent' if k3s.flux_operator.state == 'absent' else ( 'absent' if fluxrepo.create_kustomization == false else fluxrepo.state ) }}"
+  loop: "{{ k3s.flux_operator.repos }}"
+  loop_control:
+    loop_var: fluxrepo
+    label: "Repo: {{ fluxrepo.name }} state: {{ required_state }}"
+  when: (k3s.flux_operator.state == 'present') or (k3s.flux_operator.state == 'absent' and kustomization_crd_exists)
+
+
+
+
+

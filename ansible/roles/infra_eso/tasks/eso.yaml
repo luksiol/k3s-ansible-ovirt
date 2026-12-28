@@ -1,0 +1,53 @@
+---
+
+#- name: "Ensure ESO Namespace is {{ k3s.eso.state }}"
+#  kubernetes.core.k8s:
+#    state: "{{ k3s.eso.state }}"
+#    kubeconfig: "{{ kubeconfig_path }}"
+#    name: eso-system
+#    api_version: v1
+#    kind: Namespace
+#    state: present
+#  when: k3s.eso.state == 'present'
+
+
+- name: "Ensure ESO Helm Repo is {{ k3s.eso.state }}"
+  kubernetes.core.helm_repository:
+    state: "{{ k3s.eso.state }}"
+    name: external-secrets
+    repo_url: "https://charts.external-secrets.io"
+
+
+- name: "Ensure ESO and CRDs is {{ k3s.eso.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.eso.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: external-secrets
+    chart_ref: external-secrets/external-secrets
+    chart_version: "{{ deploy_profile.external_secrets_chart_version }}"
+    release_namespace: eso-system
+    create_namespace: true
+    wait: true
+    values:
+      installCRDs: true
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      tolerations:
+        - key: "node-role.kubernetes.io/control-plane"
+          operator: "Exists"
+          effect: "NoSchedule"
+      webhook:
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+        tolerations:
+          - key: "node-role.kubernetes.io/control-plane"
+            operator: "Exists"
+            effect: "NoSchedule"
+      certController:
+        nodeSelector:
+          node-role.kubernetes.io/control-plane: "true"
+        tolerations:
+          - key: "node-role.kubernetes.io/control-plane"
+            operator: "Exists"
+            effect: "NoSchedule"
+

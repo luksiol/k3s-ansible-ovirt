@@ -1,0 +1,26 @@
+---
+
+- name: Check if K3s is installed
+  ansible.builtin.shell: /usr/local/bin/k3s --version
+  register: k3s_check
+  failed_when: false
+  changed_when: false
+  check_mode: false
+
+- name: Check if K3s configuration file exists
+  ansible.builtin.stat:
+    path: /etc/rancher/k3s/k3s.yaml
+  register: k3s_file_check
+
+- name: Set fact k3s_installed
+  ansible.builtin.set_fact:
+    k3s_installed: "{{ k3s_check.rc == 0 or k3s_file_check.stat.exists }}"
+
+
+- name: Download K3s installer if k3s is not installed
+  get_url:
+    url: https://get.k3s.io
+    dest: /tmp/get_k3s.sh
+    mode: '0755'
+  when:
+    - not k3s_installed

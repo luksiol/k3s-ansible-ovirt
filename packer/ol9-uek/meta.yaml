@@ -1,0 +1,4 @@
+description: "Oracle Linux 9 (LVM + Kickstart)"
+ovirt_os: "rhel_9x64"
+vmware_os: "oracleLinux9_64Guest"
+template_prefix: "Template-OL9-Custom"

@@ -1,0 +1,3 @@
+kubeconfig_path: "./k3s-local.yaml"
+
+

@@ -1,0 +1,95 @@
+---
+
+
+- name: "Check or create directory for certs on control-plane nodes"
+  ansible.builtin.file:
+    path: /var/lib/rancher/k3s/server/tls
+    state: directory
+    mode: '0700'
+    owner: root
+    group: root
+  when:
+    - k3s.settings.ca.custom_ca | default(false)
+    - inventory_hostname == groups['server']
+
+
+- name: "Copy certs from runner to control-plane nodes"
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/certs/{{ item }}"
+    dest: "/var/lib/rancher/k3s/server/tls/{{ item }}"
+    mode: '0600'
+    owner: root
+    group: root
+    force: false
+  loop:
+    - client-ca.crt
+    - client-ca.key
+    - server-ca.crt
+    - server-ca.key
+    - request-header-ca.crt
+    - request-header-ca.key
+  when:
+    - k3s.settings.ca.custom_ca | default(false)
+    - inventory_hostname == groups['server']
+
+
+- name: "Define certs expire days"
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ ('server' in group_names) | ternary('k3s', 'k3s-agent') }}.env"
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      CATTLE_NEW_SIGNED_CERT_EXPIRATION_DAYS={{ k3s.settings.ca.certs_expiration_days }}
+  when:
+    - k3s.settings.ca.certs_expiration_days is defined
+    - k3s.settings.ca.certs_expiration_days | string | length > 0      
+  notify: "Restart k3s"
+
+
+- name: Create K3s config directory
+  ansible.builtin.file:
+    path: /etc/rancher/k3s
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+
+- name: Extract custom registries from controller environment
+  ansible.builtin.set_fact:
+    custom_registries: >-
+      {{
+        lookup('ansible.builtin.pipe', 'env')
+        .splitlines()
+        | select('match', '^REGISTRY_.+=')
+        | map('regex_replace', '=.*$', '')
+        | list
+      }}
+
+
+- name: "Generate registries.yaml for custom registries (ENV from CI/CD: REGISTRY_<registryname>)"
+  ansible.builtin.template:
+    src: "../templates/registries.yaml.j2"
+    dest: /etc/rancher/k3s/registries.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  notify: Restart k3s
+
+
+- name: "Copy custom trusted CAs for system-wide"
+  ansible.builtin.copy:
+    content: "{{ k3s.trusted_CAs }}"
+    dest: "{{ (ansible_facts['os_family'] == 'RedHat') | ternary('/etc/pki/ca-trust/source/anchors/custom-ca.crt', '/usr/local/share/ca-certificates/custom-ca.crt') }}"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: "Update CA"
+  when:
+    - (k3s.trusted_CAs | default('', true) | string | trim | length) > 0
+
+
+- name: "Restart services"
+  ansible.builtin.meta: flush_handlers
+

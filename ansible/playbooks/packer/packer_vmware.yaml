@@ -1,0 +1,206 @@
+- name: Packer VMware
+  hosts: localhost
+  become: false
+  gather_facts: true
+  connection: local
+  vars:
+    build_dir: "/packer/build-{{ os_type }}/output-{{ os_type }}-vmware"
+    vmdk_file: "{{ os_type }}-vmware-base.vmdk"
+    vmdk_path: "{{ build_dir }}/{{ vmdk_file }}"
+    ovf_work_dir: "/tmp/ovf-{{ template_name }}"
+    ovf_path: "{{ ovf_work_dir }}/{{ template_name }}.ovf"
+
+    poll_interval: 30        # co ile sekund sprawdzac postep
+    upload_timeout: 7200     # maksymalny czas uploadu w sekundach
+    progress_debug: false    # true = wypisuj surowe dane zadania z vCenter
+
+  tasks:
+    - name: Upload streamOptimized VMDK via OVF and create VMware Template
+      block:
+        - name: Check VMDK file exists
+          ansible.builtin.stat:
+            path: "{{ vmdk_path }}"
+          register: info_file
+          failed_when: not info_file.stat.exists
+
+        - name: Read VMDK virtual size
+          ansible.builtin.command: "qemu-img info --output=json {{ vmdk_path }}"
+          register: qemu_info
+          changed_when: false
+
+        - name: Set progress and guest OS facts
+          ansible.builtin.set_fact:
+            image_virtual_size: "{{ (qemu_info.stdout | from_json)['virtual-size'] | int }}"
+            progress_total_bytes: "{{ info_file.stat.size | int }}"
+            guest_os_id: "{{ vmware_os | default('otherLinux64Guest', true) }}"
+
+        - name: Show sizes
+          ansible.builtin.debug:
+            msg: >-
+              compressed file: {{ (info_file.stat.size / 1024 / 1024) | round(0) | int }} MiB,
+              virtual disk: {{ (image_virtual_size | int / 1024 / 1024 / 1024) | round(2) }} GiB,
+              guest_os: {{ guest_os_id }}
+
+        - name: Create temporary OVF working directory
+          ansible.builtin.file:
+            path: "{{ ovf_work_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Link VMDK into temporary OVF working directory
+          ansible.builtin.file:
+            src: "{{ vmdk_path }}"
+            dest: "{{ ovf_work_dir }}/{{ vmdk_file }}"
+            state: link
+
+
+        - name: Generate OVF descriptor (EFI + PVSCSI, no NIC)
+          ansible.builtin.copy:
+            dest: "{{ ovf_path }}"
+            mode: "0644"
+            content: |
+              <?xml version="1.0" encoding="UTF-8"?>
+              <Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/1"
+                        xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1"
+                        xmlns:rasd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData"
+                        xmlns:vssd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_VirtualSystemSettingData"
+                        xmlns:vmw="http://www.vmware.com/schema/ovf">
+                <References>
+                  <File ovf:href="{{ vmdk_file }}" ovf:id="file1" ovf:size="{{ info_file.stat.size }}"/>
+                </References>
+                <DiskSection>
+                  <Info>Virtual disk information</Info>
+                  <Disk ovf:capacity="{{ image_virtual_size }}"
+                        ovf:capacityAllocationUnits="byte"
+                        ovf:diskId="vmdisk1"
+                        ovf:fileRef="file1"
+                        ovf:format="http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized"/>
+                </DiskSection>
+                <VirtualSystem ovf:id="{{ template_name }}">
+                  <Info>A virtual machine</Info>
+                  <Name>{{ template_name }}</Name>
+                  <OperatingSystemSection ovf:id="100" vmw:osType="{{ guest_os_id }}">
+                    <Info>Guest Operating System</Info>
+                  </OperatingSystemSection>
+                  <VirtualHardwareSection>
+                    <Info>Virtual hardware requirements</Info>
+                    <System>
+                      <vssd:ElementName>Virtual Hardware Family</vssd:ElementName>
+                      <vssd:InstanceID>0</vssd:InstanceID>
+                      <vssd:VirtualSystemIdentifier>{{ template_name }}</vssd:VirtualSystemIdentifier>
+                      <vssd:VirtualSystemType>vmx-19</vssd:VirtualSystemType>
+                    </System>
+                    <Item>
+                      <rasd:AllocationUnits>hertz * 10^6</rasd:AllocationUnits>
+                      <rasd:Description>Number of Virtual CPUs</rasd:Description>
+                      <rasd:ElementName>{{ vm_cpu_cores | default(2) }} virtual CPU(s)</rasd:ElementName>
+                      <rasd:InstanceID>1</rasd:InstanceID>
+                      <rasd:ResourceType>3</rasd:ResourceType>
+                      <rasd:VirtualQuantity>{{ vm_cpu_cores | default(2) }}</rasd:VirtualQuantity>
+                    </Item>
+                    <Item>
+                      <rasd:AllocationUnits>byte * 2^20</rasd:AllocationUnits>
+                      <rasd:Description>Memory Size</rasd:Description>
+                      <rasd:ElementName>{{ vm_memory_mb | default(4096) }}MB of memory</rasd:ElementName>
+                      <rasd:InstanceID>2</rasd:InstanceID>
+                      <rasd:ResourceType>4</rasd:ResourceType>
+                      <rasd:VirtualQuantity>{{ vm_memory_mb | default(4096) }}</rasd:VirtualQuantity>
+                    </Item>
+                    <Item>
+                      <rasd:Address>0</rasd:Address>
+                      <rasd:Description>SCSI Controller</rasd:Description>
+                      <rasd:ElementName>SCSI Controller 0</rasd:ElementName>
+                      <rasd:InstanceID>3</rasd:InstanceID>
+                      <rasd:ResourceSubType>VirtualSCSI</rasd:ResourceSubType>
+                      <rasd:ResourceType>6</rasd:ResourceType>
+                    </Item>
+                    <Item>
+                      <rasd:AddressOnParent>0</rasd:AddressOnParent>
+                      <rasd:ElementName>Hard Disk 1</rasd:ElementName>
+                      <rasd:HostResource>ovf:/disk/vmdisk1</rasd:HostResource>
+                      <rasd:InstanceID>4</rasd:InstanceID>
+                      <rasd:Parent>3</rasd:Parent>
+                      <rasd:ResourceType>17</rasd:ResourceType>
+                    </Item>
+                    <vmw:Config ovf:required="false" vmw:key="firmware" vmw:value="efi"/>
+                  </VirtualHardwareSection>
+                </VirtualSystem>
+              </Envelope>
+
+        - name: Starting upload image
+          ansible.builtin.debug:
+            msg: >-
+              Starting upload image (compressed: {{ (info_file.stat.size / 1024 / 1024 / 1024) | round(2) }} GiB,
+              virtual disk: {{ (image_virtual_size | int / 1024 / 1024 / 1024) | round(2) }} GiB)
+
+        - name: Ensure target VM folder hierarchy exists in vCenter
+          vars:
+            folder_parts: "{{ (vcenter_template_path | regex_replace('^/|/$', '')).split('/') }}"
+          community.vmware.vcenter_folder:
+            hostname: "{{ vcenter_hostname }}"
+            username: "{{ vcenter_username }}"
+            password: "{{ vcenter_password }}"
+            validate_certs: "{{ vcenter_validate_certs }}"
+            datacenter: "{{ datacenter_name }}"
+            parent_folder: "{{ folder_parts[:idx] | join('/') if idx > 0 else omit }}"
+            folder_name: "{{ item }}"
+            folder_type: vm
+            state: present
+          loop: "{{ folder_parts }}"
+          loop_control:
+            index_var: idx
+          when: vcenter_template_path | default('', true) | length > 0
+
+        
+
+        - name: "Deploy VMDK via OVF (async) - {{ template_name }}"
+          community.vmware.vmware_deploy_ovf:
+            hostname: "{{ vcenter_hostname }}"
+            username: "{{ vcenter_username }}"
+            password: "{{ vcenter_password }}"
+            validate_certs: "{{ vcenter_validate_certs }}"
+            datacenter: "{{ datacenter_name }}"
+            cluster: "{{ cluster_name }}"
+            datastore: "{{ datastore_name }}"
+            folder: "/{{ datacenter_name }}/vm{{ ('/' + (vcenter_template_path | regex_replace('^/|/$', ''))) if (vcenter_template_path | default('', true) | length > 0) else '' }}"
+            name: "{{ template_name }}"
+            ovf: "{{ ovf_path }}"
+            disk_provisioning: thin
+            power_on: false
+            wait: true
+            wait_for_ip_address: false
+          async: "{{ upload_timeout }}"
+          poll: 0
+          register: upload_job
+
+
+        - name: Init upload state
+          ansible.builtin.set_fact:
+            upload_done: false
+            upload_check: 0
+            max_checks: "{{ (upload_timeout // poll_interval) | int }}"
+
+        - name: Monitor upload progress
+          ansible.builtin.include_tasks: upload_progress_vmware.yaml
+
+        - name: Fail when upload did not finish in time
+          ansible.builtin.fail:
+            msg: "Upload not finished after {{ upload_timeout }}s"
+          when: not upload_done
+
+        - name: "Convert VM to Template - {{ template_name }}"
+          community.vmware.vmware_guest:
+            hostname: "{{ vcenter_hostname }}"
+            username: "{{ vcenter_username }}"
+            password: "{{ vcenter_password }}"
+            validate_certs: "{{ vcenter_validate_certs }}"
+            datacenter: "{{ datacenter_name }}"
+            folder: "/{{ datacenter_name }}/vm{{ ('/' + (vcenter_template_path | regex_replace('^/|/$', ''))) if (vcenter_template_path | default('', true) | length > 0) else '' }}"
+            name: "{{ template_name }}"
+            is_template: true
+
+      always:
+        - name: Remove temporary OVF working directory
+          ansible.builtin.file:
+            path: "{{ ovf_work_dir }}"
+            state: absent

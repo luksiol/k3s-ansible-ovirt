@@ -1,0 +1,32 @@
+---
+
+
+
+- name: "Reset list VMs for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_env: []
+
+
+- name: "Get VMS for cluster: {{ env_name }}"
+  ansible.builtin.set_fact:
+    vms_env: >-
+      {{
+        k3s.vms | dict2items 
+        | selectattr('value.cluster', 'equalto', 'ovirt/' ~ env_name) 
+        | items2dict
+      }}
+
+
+- name: Login logout create vms and wait for cloudinit
+  block:
+    - name: Login to Ovirt
+      ansible.builtin.include_tasks: ovirt_login.yaml
+
+    - name: Create Vms
+      ansible.builtin.include_tasks: ovirt_vms.yaml
+
+  always:
+    - name: Logout from Ovirt
+      ansible.builtin.include_tasks: ovirt_logout.yaml
+  when:
+    - vms_env | length > 0

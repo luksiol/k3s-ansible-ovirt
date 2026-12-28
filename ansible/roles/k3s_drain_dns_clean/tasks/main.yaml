@@ -1,0 +1,22 @@
+
+
+- name: "Try get kubeconfig before drain"
+  ansible.builtin.include_role:
+    name: k3s_get_kubeconfig_and_token
+  vars:
+    allow_fail: true
+
+- name: Check if kubeconfig exists
+  ansible.builtin.stat:
+    path: "{{ kubeconfig_path }}"
+  register: kubeconfig_file
+
+
+- name: Drain/Uncordon 
+  ansible.builtin.include_tasks: "drain_uncordon.yaml"
+  when: "'destroy' not in ansible_run_tags"
+
+- name: DNS clean
+  ansible.builtin.include_tasks: "dns_clean.yaml"
+  when: "'destroy' in ansible_run_tags"
+    

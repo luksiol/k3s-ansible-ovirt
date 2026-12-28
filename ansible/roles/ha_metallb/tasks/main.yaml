@@ -1,0 +1,27 @@
+---
+
+- name: Set MetalLB state
+  ansible.builtin.set_fact:
+    metallb_state: "{{ (k3s.settings.workload_lb == 'metallb') | ternary('present', 'absent') }}"
+
+- name: Set Workload VIP IP
+  ansible.builtin.set_fact:
+    k3s_workload_ip: "{{ ipam_addresses['workload-' ~ k3s.settings.cluster_name]['ip'] if ipam_addresses['workload-' ~ k3s.settings.cluster_name] is defined else k3s.settings.workload_vip }}"
+
+
+- name: MetalLB Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - config.yaml
+    - metallb.yaml
+  when:
+    - metallb_state == 'absent'
+
+
+- name: MetalLB Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - metallb.yaml
+    - config.yaml
+  when:
+    - metallb_state == 'present'

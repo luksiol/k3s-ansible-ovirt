@@ -1,0 +1,13 @@
+---
+
+- name: "Ensure ExternalDNS namespace is {{ k3s.external_dns.state }}"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    state: "{{ k3s.external_dns.state }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: external-dns-system
+
+

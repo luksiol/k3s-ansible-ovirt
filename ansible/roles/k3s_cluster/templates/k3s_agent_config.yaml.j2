@@ -1,0 +1,19 @@
+{% set k3s_version = hostvars['localhost']['deploy_profile']['k3s_version'] %}
+{% set existing_kubelet_args = k3s['vms'][inventory_hostname].get('k3s', {}).get('kubelet-arg', []) %}
+{% if existing_kubelet_args or k3s_version is version('v1.37.0', '<') %}
+kubelet-arg:
+{% for arg in existing_kubelet_args %}
+  - "{{ arg }}"
+{% endfor %}
+{% if k3s_version is version('v1.37.0', '<') %}
+  - "feature-gates=ClusterTrustBundleProjection=true"
+{% endif %}
+{% endif %}
+
+server: "https://{{ k3s_api_ip }}:6443"
+token: "{{ hostvars['localhost']['k3s_token_encoded']['content'] | b64decode | trim }}"
+node-ip: "{{ k3s_node_ip }}"
+node-label:
+  - "custom-node-env={{ k3s['vms'][inventory_hostname]['cluster'] | replace('/', '-') }}"
+  - "custom-role=worker"
+

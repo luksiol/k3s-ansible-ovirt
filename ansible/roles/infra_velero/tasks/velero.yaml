@@ -1,0 +1,129 @@
+---
+
+
+- name: "Ensure Velero Helm repo is {{ k3s.velero.state }}"
+  kubernetes.core.helm_repository:
+    name: vmware-tanzu
+    repo_url: https://vmware-tanzu.github.io/helm-charts
+    state: "{{ k3s.velero.state }}"
+
+
+- name: "Ensure Velero is {{ k3s.velero.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.velero.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: velero
+    chart_ref: vmware-tanzu/velero
+    chart_version: "{{ deploy_profile.velero.chart_version }}"
+    release_namespace: velero-system
+    create_namespace: false
+    wait: true
+    timeout: 300s
+
+    values:
+      image:
+        tag: "v{{ deploy_profile.velero.tag }}"
+
+      initContainers:
+        - name: velero-plugin-for-aws
+          image: "velero/velero-plugin-for-aws:v{{ deploy_profile.velero.plugins_version.aws }}"
+          imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - mountPath: /target
+              name: plugins
+
+      configuration:
+        backupStorageLocation:
+          - name: default
+            provider: aws
+            bucket: "{{ k3s.velero.s3.bucket }}"
+            default: true
+            config:
+              region: "{{ k3s.velero.s3.region }}"
+              s3ForcePathStyle: true
+              s3Url: "{{ k3s.velero.s3.url }}"
+        defaultVolumesToFsBackup: true
+        uploaderType: kopia
+        logLevel: info
+        logFormat: json
+        repositoryMaintenanceJob:
+          repositoryConfigData:
+            name: "velero-repo-maintenance"
+            global:
+              keepLatestMaintenanceJobs: 2
+
+      deployNodeAgent: true
+      snapshotsEnabled: false
+      
+      nodeAgent:
+        nodeSelector:
+          custom-role: worker
+
+      credentials:
+        useSecret: true
+        secretContents:
+          cloud: |
+            [default]
+            aws_access_key_id={{ lookup('ansible.builtin.env', 'backup_s3_key').split(':')[0] }}
+            aws_secret_access_key={{ lookup('ansible.builtin.env', 'backup_s3_key').split(':')[1] }}
+
+      schedules:
+        daily:
+          disabled: false
+          schedule: "{{ k3s.velero.schedule | default('0 2 * * *') }}"
+          template:
+            ttl: "{{ k3s.velero.ttl | default('120h') }}"
+            excludedNamespaces:
+              - "cert-manager-system"
+              - "eso-secrets"
+              - "eso-system"
+              - "external-dns-system"
+              - "fluentbit-system"
+              - "flux-system"
+              - "kube-node-lease"
+              - "kube-public"
+              - "kube-system"
+              - "kured-system"
+              - "ovirt-csi-system"
+              - "upgrade-plans-system"
+              - "velero-system"
+            resourcePolicy:
+              kind: ConfigMap
+              name: velero-volume-policy
+
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+  no_log: true
+
+
+
+- name: "Cleanup Velero CRDs when state is absent"
+  kubernetes.core.k8s:
+    kubeconfig: "{{ kubeconfig_path }}"
+    kind: CustomResourceDefinition
+    name: "{{ crd }}"
+    state: absent
+  loop:
+    - backuprepositories.velero.io
+    - backups.velero.io
+    - backupstoragelocations.velero.io
+    - datadownloads.velero.io
+    - datauploads.velero.io
+    - deletebackuprequests.velero.io
+    - downloadrequests.velero.io
+    - podvolumebackups.velero.io
+    - podvolumerestores.velero.io
+    - restores.velero.io
+    - schedules.velero.io
+    - serverstatusrequests.velero.io
+    - volumesnapshotlocations.velero.io
+  loop_control:
+    loop_var: crd
+  when: k3s.velero.state == 'absent'
+
+
+

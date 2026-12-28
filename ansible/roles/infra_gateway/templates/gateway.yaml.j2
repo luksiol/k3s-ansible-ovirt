@@ -1,0 +1,116 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: gateway-shared
+  namespace: gateway-system
+  annotations:
+{% if k3s.settings.workload_lb == 'kubevip' %}
+    kube-vip.io/loadbalancerIPs: "{{ k3s_workload_ip }}"
+{% elif k3s.settings.workload_lb == 'cilium' %}
+    io.cilium/lb-ip-am-pools: "apps-pool"
+{% else %}
+    metallb.universe.tf/address-pool: "apps-pool"
+{% endif %}
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8000
+      allowedRoutes:
+        namespaces:
+          from: Same
+{# --- CERTMANAGER --- #}
+{% if (k3s.certmanager.state | default('absent')) == 'present' %}
+{% for cert in k3s.certmanager.certificates %}
+{% if cert.state == 'present' and cert.add_to_gateway is defined and cert.add_to_gateway.state == 'present' %}
+{% for domain in cert.dns_names %}
+    - name: "https-{{ 'wildcard' if domain.startswith('*') else 'root' }}-{{ cert.name | replace('.', '-') }}"
+      protocol: HTTPS
+      port: 8443
+      hostname: "{{ domain }}"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: "{{ cert.name | replace('.', '-') }}-tls-secret"
+      allowedRoutes:
+        namespaces:
+          from: All
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{# --- OPENBAO --- #}
+{% if k3s.eso.state == 'present' and (k3s.eso.openbao.state | default('absent')) == 'present' %}
+{% for store_key, cert_list in k3s.eso.openbao.stores.items() %}
+{% for cert in cert_list %}
+{% if cert.add_to_gateway is defined and cert.add_to_gateway.state == 'present' %}
+    - name: "https-root-{{ cert.name | replace('.', '-') }}"
+      protocol: HTTPS
+      port: 8443
+      hostname: "{{ cert.name }}"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: "{{ cert.name | replace('.', '-') }}-tls-secret"
+      allowedRoutes:
+        namespaces:
+          from: All
+{% if cert.add_to_gateway.wildcard | bool %}
+    - name: "https-wildcard-{{ cert.name | replace('.', '-') }}"
+      protocol: HTTPS
+      port: 8443
+      hostname: "*.{{ cert.name }}"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: "{{ cert.name | replace('.', '-') }}-tls-secret"
+      allowedRoutes:
+        namespaces:
+          from: All
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% endif %}
+{# --- KUBERNETES LOCAL --- #}
+{% if k3s.eso.state == 'present' and (k3s.eso.kubernetes_local.state | default('absent')) == 'present' %}
+{% for cert in k3s.eso.kubernetes_local.secrets %}
+{% if cert.add_to_gateway is defined and cert.add_to_gateway.state == 'present' %}
+    - name: "https-root-{{ cert.name | lower | replace('.', '-') | replace('_', '-') }}"
+      protocol: HTTPS
+      port: 8443
+      hostname: "{{ cert.name | lower | replace('-', '.') | replace('_', '.') }}"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: "{{ cert.name | lower | replace('.', '-') | replace('_', '-') }}-tls-secret"
+      allowedRoutes:
+        namespaces:
+          from: All
+{% if cert.add_to_gateway.wildcard | bool %}
+    - name: "https-wildcard-{{ cert.name | lower | replace('.', '-') | replace('_', '-') }}"
+      protocol: HTTPS
+      port: 8443
+      hostname: "*.{{ cert.name | lower | replace('-', '.') | replace('_', '.') }}"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: "{{ cert.name | lower | replace('.', '-') | replace('_', '-') }}-tls-secret"
+      allowedRoutes:
+        namespaces:
+          from: All
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}

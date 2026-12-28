@@ -1,0 +1,4 @@
+description: "Ubuntu 26.04 LTS (LVM + Autoinstall)"
+ovirt_os: "ubuntu_18_04"
+vmware_os: "ubuntu64Guest"
+template_prefix: "Template-Ubuntu26-Custom"

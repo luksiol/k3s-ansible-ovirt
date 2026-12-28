@@ -1,0 +1,55 @@
+---
+
+
+- name: Gather facts only for nodes with state present
+  ansible.builtin.setup:
+
+
+- name: Check cluster exists and working API
+  ansible.builtin.include_tasks:
+    file: check_cluster_status.yaml
+
+
+- name: Set Local k3s_cluster_exists
+  ansible.builtin.set_fact:
+    k3s_cluster_exists: "{{ hostvars['localhost']['k3s_cluster_exists'] }}"
+
+
+- name: Create audit-policy.yaml if audit enabled
+  ansible.builtin.template:
+    src: ../templates/k3s_audit-policy.yaml.j2
+    dest: /etc/rancher/k3s/audit-policy.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  notify: Restart k3s
+  when:
+    - k3s.settings.audit_enabled | default(false)
+
+
+- name: Create config.yaml for k3s before cluster-init
+  ansible.builtin.template:
+    src: templates/k3s_server_config.yaml.j2
+    dest: /etc/rancher/k3s/config.yaml
+    owner: root
+    group: root
+    mode: '0600'
+  vars:
+    is_join_node: false
+  notify: Restart k3s
+  when:
+    - not k3s_installed
+    - not k3s_cluster_exists
+
+- name: Run K3s cluster init on first control-plane node
+  ansible.builtin.shell: |
+    INSTALL_K3S_VERSION="{{ hostvars['localhost']['deploy_profile']['k3s_version'] }}" /tmp/get_k3s.sh server
+  when:
+    - not k3s_installed
+    - not k3s_cluster_exists
+  notify: Wait for 6443 port working
+
+
+- name: "Restart services"
+  ansible.builtin.meta: flush_handlers
+

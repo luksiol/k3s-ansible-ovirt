@@ -1,0 +1,224 @@
+
+---
+
+
+- name: "Check IP reservations in phpipam"
+  ansible.builtin.uri:
+    url: "{{ k3s.ipam[k3s.ipam.provider]['url'] | regex_replace('/$', '') }}/api/{{ k3s.ipam[k3s.ipam.provider]['app_id'] }}/addresses/search_hostname/{{ item.key | urlencode }}/"
+    method: GET
+    headers:
+      token: "{{ lookup('env', 'phpipam_token') }}"
+    status_code: [200, 404]
+  loop: "{{ ipam_targets }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: item.value.infra.nic_ip_address | default('') == 'ipam'
+  changed_when: false
+  register: ipam_existing
+
+
+- name: "Remove IP address from phpipam"
+  ansible.builtin.uri:
+    url: "{{ k3s.ipam[k3s.ipam.provider]['url'] | regex_replace('/$', '') }}/api/{{ k3s.ipam[k3s.ipam.provider]['app_id'] }}/addresses/{{ item.json.data[0].id | urlencode }}/"
+    method: DELETE
+    headers:
+      token: "{{ lookup('env', 'phpipam_token') }}"
+    status_code: [200]
+  loop: "{{ ipam_existing.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - item is not skipped
+    - item.status == 200
+    - item.item.value.infra.state == 'absent' or is_destroy_mode
+  changed_when: true
+  register: ipam_deleted
+
+
+
+- name: "Reserve ip address in phpipam"
+  ansible.builtin.uri:
+    url: "{{ k3s.ipam[k3s.ipam.provider]['url'] | regex_replace('/$', '') }}/api/{{ k3s.ipam[k3s.ipam.provider]['app_id'] }}/addresses/first_free/{{ k3s.ipam[k3s.ipam.provider]['subnet_id'] | urlencode }}/"
+    method: POST
+    headers:
+      token: "{{ lookup('env', 'phpipam_token') }}"
+    body_format: json
+    body:
+      hostname: "{{ item.item.key }}"
+      description: "{{ item.item.value.description if item.item.value.description is defined  }} K3s cluster: {{ k3s.settings.cluster_name }}"
+    status_code: 201
+  loop: "{{ ipam_existing.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - item is not skipped
+    - item.status == 404
+    - item.item.value.infra.state != 'absent' and not is_destroy_mode
+  changed_when: true
+  register: ipam_new_allocations
+
+
+- name: "Get subnet details from phpipam"
+  ansible.builtin.uri:
+    url: "{{ k3s.ipam[k3s.ipam.provider]['url'] | regex_replace('/$', '') }}/api/{{ k3s.ipam[k3s.ipam.provider]['app_id'] }}/subnets/{{ k3s.ipam[k3s.ipam.provider]['subnet_id'] | urlencode }}/"
+    method: GET
+    headers:
+      token: "{{ lookup('env', 'phpipam_token') }}"
+    status_code: 200
+  changed_when: false
+  register: ipam_subnet
+
+- name: "Get nameservers details from phpipam"
+  ansible.builtin.uri:
+    url: "{{ k3s.ipam[k3s.ipam.provider]['url'] | regex_replace('/$', '') }}/api/{{ k3s.ipam[k3s.ipam.provider]['app_id'] }}/tools/nameservers/{{ ipam_subnet.json.data.nameserverId | urlencode }}/"
+    method: GET
+    headers:
+      token: "{{ lookup('env', 'phpipam_token') }}"
+    status_code: 200
+  when:
+    - ipam_subnet.json.data.nameserverId is defined
+    - ipam_subnet.json.data.nameserverId | int > 0
+  changed_when: false
+  register: ipam_nameservers
+  
+
+- name: "Get VLAN details from phpipam"
+  ansible.builtin.uri:
+    url: "{{ k3s.ipam[k3s.ipam.provider]['url'] | regex_replace('/$', '') }}/api/{{ k3s.ipam[k3s.ipam.provider]['app_id'] }}/vlans/{{ ipam_subnet.json.data.vlanId | urlencode }}/"
+    method: GET
+    headers:
+      token: "{{ lookup('env', 'phpipam_token') }}"
+    status_code: 200
+  when:
+    - ipam_subnet.json.data.vlanId is defined
+    - ipam_subnet.json.data.vlanId | int > 0
+  changed_when: false
+  register: ipam_vlan  
+
+##########################
+
+- name: "Initialize ipam_addresses"
+  ansible.builtin.set_fact:
+    ipam_addresses: {}
+
+
+- name: "Set basic information from IPAM"
+  ansible.builtin.set_fact:
+    ipam_addresses: {}
+    ipam_netmask: "{{ ipam_subnet.json.data.calculation['Subnet netmask'] }}"
+    ipam_gateway: >-
+      {{
+        ipam_subnet.json.data.gateway.ip_addr
+        if (ipam_subnet.json.data.gateway is defined and ipam_subnet.json.data.gateway is mapping)
+        else (ipam_subnet.json.data.gateway | default('', true))
+      }}
+
+    ipam_vlan_name: "{{ ipam_vlan.json.data.name if (ipam_vlan is not skipped and ipam_vlan.json.data.name is defined) else '---' }}"
+    ipam_dns_servers: >-
+      {{
+        (
+          ipam_nameservers.json.data
+          | dict2items
+          | selectattr('key', 'match', '^namesrv')
+          | map(attribute='value')
+          | select('string')
+          | join(';')
+          | regex_replace('[,\\s]+', ';')
+          | split(';')
+          | map('trim')
+          | reject('equalto', '')
+          | unique
+          | list
+        )
+        if (ipam_nameservers is not skipped and ipam_nameservers.json.data is defined)
+        else []
+      }}
+
+- name: "Add existing IPAM addresses to dictionary"
+  ansible.builtin.set_fact:
+    ipam_addresses: >-
+      {{
+        ipam_addresses | combine({
+          item.item.key: {
+            'ip': item.json.data[0].ip,
+            'netmask': ipam_netmask,
+            'gateway': ipam_gateway,
+            'dns_servers': ipam_dns_servers,
+            'vlan_name': ipam_vlan_name
+          }
+        })
+      }}
+  loop: "{{ ipam_existing.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+  when:
+    - item is not skipped
+    - item.status == 200
+
+- name: "Add newly allocated IPAM addresses to dictionary"
+  ansible.builtin.set_fact:
+    ipam_addresses: >-
+      {{
+        ipam_addresses | combine({
+          item.item.item.key: {
+            'ip': item.json.data,
+            'netmask': ipam_netmask,
+            'gateway': ipam_gateway,
+            'dns_servers': ipam_dns_servers,
+            'vlan_name': ipam_vlan_name
+          }
+        })
+      }}
+  loop: "{{ ipam_new_allocations.results }}"
+  loop_control:
+    label: "{{ item.item.item.key }}"
+  when:
+    - item is not skipped
+    - item.status == 201
+
+
+- name: "Save new invetory for ansible"
+  ansible.builtin.add_host:
+    name: "{{ item.key }}"
+    ansible_host: "{{ ipam_addresses[item.key].ip }}"
+  loop: "{{ k3s.vms | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - item.key in ipam_addresses
+    - hostvars[item.key]['ansible_host'] | default('') == 'ipam'
+  changed_when: false
+
+
+- name: Save debug new Ansible inventory
+  ansible.builtin.shell: |
+    {
+      echo -e "HOST\tTYPE\tANSIBLE_HOST\tNETMASK\tGATEWAY\tDNS\tVLAN\tSTATE\tDESCRIPTION"
+      echo -e "----\t------\t------------\t-------\t-------\t---\t----\t-----\t-----------"
+      {% for item in ipam_targets %}
+      {% if item.key not in groups['all'] | default([]) and (item.value.infra.state | default('present')) != 'absent' %}
+      {% set vip_ipam = ipam_addresses[item.key] | default({}) %}
+      echo -e "{{ item.key }}\tVIP\t{{ vip_ipam.ip | default(item.value.infra.nic_ip_address, true) | default('---', true) }}\t---\t---\t---\t{{ item.value.infra.nic_profile_name | default(vip_ipam.vlan_name, true) | default('---', true) }}\t{{ item.value.infra.state | default('present', true) }}\t{{ item.value.description | default('---', true) }}"
+      {% endif %}
+      {% endfor %}
+      {% for group_name in ['server', 'agent', 'nfs'] %}
+      {% for host in groups[group_name] | default([]) %}
+      {% set vm_infra = (k3s.vms[host].infra | default({})) %}
+      {% set host_state = vm_infra.state | default(hostvars[host]['state'] | default('---')) %}
+      {% if host_state != 'absent' %}
+      {% set host_ipam = ipam_addresses[host] | default({}) %}
+      {% set host_dns = vm_infra.dns_servers | default(host_ipam.dns_servers, true) | default(ipam_dns_servers, true) | default([], true) %}
+      echo -e "{{ host }}\t{{ group_name }}\t{{ hostvars[host]['ansible_host'] | default('---', true) }}\t{{ host_ipam.netmask | default(vm_infra.nic_netmask, true) | default('---', true) }}\t{{ host_ipam.gateway | default(vm_infra.nic_gateway, true) | default('---', true) }}\t{{ (host_dns | join(',')) if host_dns else '---' }}\t{{ vm_infra.nic_profile_name | default(host_ipam.vlan_name, true) | default('---', true) }}\t{{ host_state }}\tVM Node"
+      {% endif %}
+      {% endfor %}
+      {% endfor %}
+    } | column -t -s $'\t'
+  register: table_out
+  changed_when: false
+  when: not is_destroy_mode
+
+
+- name: Ansible IPAM generated inventory
+  ansible.builtin.debug:
+    var: table_out.stdout_lines
+  when: not is_destroy_mode

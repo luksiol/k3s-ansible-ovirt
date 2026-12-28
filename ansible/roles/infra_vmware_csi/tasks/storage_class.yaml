@@ -1,0 +1,30 @@
+---
+
+
+
+- name: "Ensure VMware CSI StorageClasses is required state"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.vmware_csi.state == 'absent' or storageclass.state | default('present') == 'absent') else 'present' }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-vmware-csi
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: storage.k8s.io/v1
+      kind: StorageClass
+      metadata:
+        name: "{{ storageclass.name }}"
+        annotations:
+          storageclass.kubernetes.io/is-default-class: "{{ 'true' if (storageclass.default | default(false) | bool) else 'false' }}"
+      provisioner: "csi.vsphere.vmware.com"
+      parameters:
+        storagepolicyname: "{{ storageclass.datastore.name if storageclass.datastore.type == 'policy' else omit }}"
+        datastoreurl: "{{ storageclass.datastore.name if storageclass.datastore.type == 'datastoreurl' else omit }}"
+        csi.storage.k8s.io/fstype: "ext4"
+      allowVolumeExpansion: true
+      reclaimPolicy: "{{ storageclass.policy }}"
+      volumeBindingMode: "{{ storageclass.binding }}"
+  loop: "{{ k3s.vmware_csi.storage_classes | default([]) }}"
+  loop_control:
+    loop_var: storageclass
+    label: "{{ storageclass.name }} state: {{ storageclass.state | default('present') }}"

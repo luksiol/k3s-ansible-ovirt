@@ -1,0 +1,48 @@
+---
+
+- name: Reset Ovirt Envs
+  ansible.builtin.set_fact:
+    ovirt_clusters: []
+
+- name: Get ovirt Envs
+  ansible.builtin.set_fact:
+    ovirt_clusters: >-
+      {{
+        ovirt_clusters | default({}) | combine({
+          item.key: {
+            'conn': lookup('ansible.builtin.env', 'OVIRT_connection_' ~ item.key) | mandatory
+          }
+        })
+      }}
+  loop: "{{ k3s.ovirt.clusters | dict2items }}"
+  loop_control:
+    label: "Cluster: {{ item.key }}"
+
+
+
+- name: Ovirt CSI StorageClass Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - storage_class.yaml
+    - driver.yaml
+    - config.yaml
+    - description_controller.yaml
+    - namespace.yaml
+  when:
+    - k3s.ovirt_csi.state == 'absent'
+
+
+- name: Ovirt CSI StorageClass Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - config.yaml
+    - driver.yaml
+    - description_controller.yaml
+    - storage_class.yaml
+  when:
+    - k3s.ovirt_csi.state == 'present'
+
+
+
+

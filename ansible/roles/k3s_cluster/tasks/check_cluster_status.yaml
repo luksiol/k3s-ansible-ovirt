@@ -1,0 +1,45 @@
+---
+
+
+- name: Check TCP Port 6443 working on API_VIP
+  ansible.builtin.wait_for:
+    host: "{{ k3s_api_ip }}"
+    port: 6443
+    state: started
+    timeout: 10
+  become: false
+  retries: 10
+  delegate_to: localhost
+  register: port_check
+  run_once: true
+  #ignore_errors: true
+  failed_when: false
+
+
+- name: Check kube Api working by API_VIP
+  ansible.builtin.uri:
+    url: "https://{{ k3s_api_ip }}:6443/readyz"
+    method: GET
+    validate_certs: false
+    status_code:
+      - 200
+      - 401
+    timeout: 3
+  register: kube_api_check
+  until: kube_api_check.status is defined and kube_api_check.status in [200, 401]
+  retries: 10
+  delay: 2
+  become: false
+  delegate_to: localhost
+  run_once: true
+  #failed_when: false
+  when:
+    - port_check.state is defined and port_check.state == "started"
+
+
+- name: Check if cluster working
+  ansible.builtin.set_fact:
+    k3s_cluster_exists: "{{ kube_api_check.status is defined and kube_api_check.status in [200, 401] }}"
+  delegate_to: localhost
+  delegate_facts: true
+  run_once: true

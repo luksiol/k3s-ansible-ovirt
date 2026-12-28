@@ -1,0 +1,56 @@
+---
+
+
+- name: Set fact destroy or create mode
+  ansible.builtin.set_fact:
+    is_destroy_mode: "{{ 'destroy' in ansible_run_tags }}"
+
+
+- name: "Build list of IPAM targets"
+  ansible.builtin.set_fact:
+    ipam_targets: >-
+      {{
+        [
+          {
+            'key': k3s.settings.api_hostname,
+            'value': {
+              'description': 'API VIP',
+              'infra': {
+                'nic_ip_address': k3s.settings.api_vip,
+                'state': 'present'
+              }
+            }
+          },
+          {
+            'key': 'workload-' ~ k3s.settings.cluster_name,
+            'value': {
+              'description': 'WORKLOAD VIP',
+              'infra': {
+                'nic_ip_address': k3s.settings.workload_vip,
+                'state': 'present'
+              }
+            }
+          }
+        ] + (k3s.vms | dict2items)
+      }}
+
+
+- name: Check if any target uses IPAM
+  ansible.builtin.set_fact:
+    has_ipam_targets: >-
+      {{
+        (
+          ipam_targets
+          | map(attribute='value.infra.nic_ip_address', default='')
+          | select('equalto', 'ipam')
+          | list
+          | length
+        ) > 0
+      }}
+
+
+- name: IPAM manage
+  ansible.builtin.include_tasks: "ipam_{{ k3s['ipam']['provider'] }}.yaml"
+  when: has_ipam_targets
+
+

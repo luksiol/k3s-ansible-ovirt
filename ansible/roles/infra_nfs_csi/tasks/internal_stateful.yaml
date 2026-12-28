@@ -1,0 +1,64 @@
+---
+
+- name: "Ensure StatefulSet NFS-CSI for Internal Storage is required state"
+  kubernetes.core.k8s:
+    state: "{{ 'absent' if (k3s.nfs_csi.state == 'absent' or storageclass.state == 'absent') else 'present' }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-nfscsi
+    definition:
+      - kind: Service
+        apiVersion: v1
+        metadata:
+          name: "nfs-server-{{ storageclass.name }}"
+          namespace: nfs-csi-system
+        spec:
+          type: ClusterIP
+          selector:
+            app: "nfs-server-{{ storageclass.name }}"
+          ports:
+            - port: 2049
+              name: nfs
+      - kind: StatefulSet
+        apiVersion: apps/v1
+        metadata:
+          name: "nfs-server-{{ storageclass.name }}"
+          namespace: nfs-csi-system
+        spec:
+          serviceName: "nfs-server-{{ storageclass.name }}"
+          replicas: 1
+          selector:
+            matchLabels:
+              app: "nfs-server-{{ storageclass.name }}"
+          template:
+            metadata:
+              labels:
+                app: "nfs-server-{{ storageclass.name }}"
+            spec:
+              nodeSelector:
+                custom-role: "worker"
+              containers:
+                - name: nfs-server
+                  image: itsthenetwork/nfs-server-alpine:latest
+                  imagePullPolicy: IfNotPresent
+                  env:
+                    - name: SHARED_DIRECTORY
+                      value: "/exports"
+                  volumeMounts:
+                    - mountPath: /exports
+                      name: nfs-vol
+                  securityContext:
+                    privileged: true
+              volumes:
+                - name: nfs-vol
+                  persistentVolumeClaim:
+                    # Mapowanie do PVC utworzonego w poprzednim kroku
+                    claimName: "{{ storageclass.name }}"
+  loop: "{{ k3s.nfs_csi.storage_classes | default([]) | selectattr('type', 'defined') | selectattr('type', 'equalto', 'internal') | list }}"
+  loop_control:
+    loop_var: storageclass
+    label: "{{ storageclass.name }} state: {{ storageclass.state }}"
+
+
+

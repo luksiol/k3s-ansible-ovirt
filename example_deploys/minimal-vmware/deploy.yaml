@@ -1,0 +1,49 @@
+# This deploy K3s with KubeVIP with permit_root_login, update on create and /var expand when resize disk
+k3s:
+  profile: "k3s-1.37"
+  settings:
+    cluster_name: "demo"  # Cluster name used in fluentbit and IPAM if using - should be uniqe for IPAM subnet if using
+    api_hostname: "k3s-demo.internal"
+    api_vip: "192.168.122.124"
+    api_ha_mode: 'l2'   # [ bgp | l2 ] if bgp, configure bgp, if other option configure kube_vip with l2, calico BGP dropped so stay with kubevip
+    workload_vip: "192.168.122.125"
+    workload_lb: "kubevip" # [ metallb | kubevip | cilium ] # Calico dropped, metallb/kubevip works with flannel. Metallb and kubevip together can't use bgp when taint control-plane is false, when network_provider is cilium we can use cilium as l2
+    workload_ha_mode: 'l2'   # [ l2 | bgp ] bgp works only with kubevip and metallb
+
+
+  vmware:
+    vms_comment: "My K3s {{ k3s.settings.cluster_name }}"  # comment passed to Vmware when every VM created
+    clusters:
+      env1:                         # Pass VMWARE_connection_string_env3 to CI/CD vars
+        insecure: true               # use ca or not
+        datacenter: "mydc1"
+        cluster: "mycluster1"
+        datastore: "DatastoreLocal"         
+        folder: "K3s/packer"                # Target folder should exists
+        template_folder: "Templates/K3s"                # Folder should exists
+
+
+  vms_settings:
+    deploy_timeout: 1500        # How long wait for deploy VMS/clone, not for detach and stop (hardcoded)
+    permit_root_login_ssh: true
+    update_on_create: true
+
+  vms:
+    "k3s-{{ k3s.settings.cluster_name }}-01.internal":
+      cluster: vmware/env1   # type ovirt / connection name
+      infra:
+        state: "running"   # running / drained / absent / stopped     (drained works if node exists, not at first deploy)
+        template_name: "k3s-ol10-uek-template"
+        memory: "12GiB"
+        cpu_cores: 4
+        disk_size: '45GiB'
+        nic_name: eth0
+        nic_ip_address: "192.168.122.126"
+        nic_gateway: "192.168.122.1"
+        nic_netmask: "255.255.255.0"
+        nic_profile_name: "VM Network"  #VLAN NAME vnic_profiles in Ovirt
+        dns_servers:
+          - "192.168.122.1"
+      k3s:
+        role: "server"  #server / agent
+

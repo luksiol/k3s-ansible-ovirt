@@ -1,0 +1,173 @@
+---
+
+
+- name: "Check if prepared Ovirt-CSI tgz exists on ansible runner cache"
+  ansible.builtin.stat:
+    path: "{{ lookup('ansible.builtin.env', 'HELM_LOCAL_CHARTS') | default('/tmp/helm_local_charts', true) }}/ovirt-csi-driver-{{ deploy_profile.ovirt_csi_chart_version }}.tgz"
+  register: chart_tarball
+  when:
+    - k3s.ovirt_csi.state == 'present'
+
+
+# Oracle doesn't publish official repo or maybe i don't know it
+# So we change image path for all images on this stage
+# This i'think simpler version than change image path in helm values.
+
+# OCNE version:    
+# - name: "Create prepared tgz for Ovirt-CSI"
+#   ansible.builtin.shell: |
+#     rm -rf /tmp/oracle-catalog && \
+#     mkdir -p /tmp/oracle-catalog && cd /tmp/oracle-catalog && \
+#     git clone --filter=blob:none --no-checkout --depth 1 https://github.com/oracle-cne/catalog.git . && \
+#     git sparse-checkout set --no-cone && \
+#     git sparse-checkout set "charts/ovirt-csi-driver-{{ deploy_profile.ovirt_csi_chart_version }}/*" && \
+#     git checkout main && \
+#     sed -i 's/\(repository:[[:space:]]\+\)olcne\//\1container-registry.oracle.com\/olcne\//g' charts/ovirt-csi-driver-{{ deploy_profile.ovirt_csi_chart_version }}/values.yaml && \
+#     sed -i 's/\(repository:[[:space:]]\+\)olcne\//\1container-registry.oracle.com\/olcne\//g' charts/ovirt-csi-driver-{{ deploy_profile.ovirt_csi_chart_version }}/templates/csi_driver_controller.yaml && \
+#     mkdir -p {{ lookup('ansible.builtin.env', 'HELM_LOCAL_CHARTS') | default('/tmp/helm_local_charts', true) }} && \
+#     helm package charts/ovirt-csi-driver-{{ deploy_profile.ovirt_csi_chart_version }} --destination {{ lookup('ansible.builtin.env', 'HELM_LOCAL_CHARTS') | default('/tmp/helm_local_charts', true) }}
+#   when: 
+#     - k3s.ovirt_csi.state == 'present'
+#     - not chart_tarball.stat.exists
+
+
+- name: "Create prepared tgz for Ovirt-CSI"
+  ansible.builtin.shell: |
+    rm -rf /tmp/oracle-catalog && \
+    mkdir -p /tmp/oracle-catalog && cd /tmp/oracle-catalog && \
+    git clone --filter=blob:none --no-checkout --depth 1 https://github.com/oracle-cne/ovirt-csi-driver-chart.git . && \
+    git sparse-checkout set --no-cone && \
+    git sparse-checkout set "chart/*" && \
+    git checkout main && \
+    sed -i 's/\(repository:[[:space:]]\+\)olcne\//\1container-registry.oracle.com\/olcne\//g' chart/values.yaml && \
+    sed -i 's/\(repository:[[:space:]]\+\)olcne\//\1container-registry.oracle.com\/olcne\//g' chart/templates/csi_driver_controller.yaml && \
+    mkdir -p {{ lookup('ansible.builtin.env', 'HELM_LOCAL_CHARTS') | default('/tmp/helm_local_charts', true) }} && \
+    helm package chart --destination {{ lookup('ansible.builtin.env', 'HELM_LOCAL_CHARTS') | default('/tmp/helm_local_charts', true) }}
+  when: 
+    - k3s.ovirt_csi.state == 'present'
+    - not chart_tarball.stat.exists
+
+
+
+# Upstream ovirt-csi-driver Helm chart does not expose configuration options for:
+# - controller nodeSelector
+# - controller tolerations
+# - node-plugin tolerations
+#
+# In this cluster, control-plane nodes can be tainted with NoSchedule.
+#
+# The post-renderer is used to enforce the following behavior:
+# - The controller is scheduled only on control-plane nodes
+# - The node plugin is allowed to run on all nodes, including control-plane nodes
+#
+# This approach avoids maintaining a custom fork of the Helm chart while still
+# allowing us to adapt the rendered manifests to cluster-specific scheduling requirements.
+
+- name: "Prepare post-renderer plugin for Helm v4"
+  block:
+    - name: "Create directory for Helm v4 plugin using host ENV variable"
+      ansible.builtin.file:
+        path: "{{ lookup('env', 'HELM_PLUGINS') }}/ovirtcsi-post-renderer-{{ k3s.ovirt_csi.cluster }}"
+        state: directory
+        mode: '0755'
+      changed_when: false
+
+    - name: "Create Helm v4 plugin definition"
+      ansible.builtin.copy:
+        dest: "{{ lookup('env', 'HELM_PLUGINS') }}/ovirtcsi-post-renderer-{{ k3s.ovirt_csi.cluster }}/plugin.yaml"
+        content: |
+          apiVersion: v1
+          type: postrenderer/v1
+          name: "ovirtcsi-post-renderer-{{ k3s.ovirt_csi.cluster }}"
+          version: 0.1.0
+          runtime: subprocess
+          runtimeConfig:
+            platformCommand:
+              - command: /tmp/ovirt-csi-post-renderer-{{ k3s.ovirt_csi.cluster }}.sh
+        mode: '0644'
+      changed_when: false
+  when:
+    - helm_version == 4
+    - k3s.ovirt_csi.state == 'present'
+
+- name: "Create Ovirt-CSI manifests post-renderer"
+  ansible.builtin.copy:
+    dest: "/tmp/ovirt-csi-post-renderer-{{ k3s.ovirt_csi.cluster }}.sh"
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      cat <&0 | yq -oy '
+        with(select(.kind == "Deployment" and .metadata.name == "ovirt-csi-controller-plugin-{{ k3s.ovirt_csi.cluster }}").spec.template.spec;
+          .tolerations = [{"operator": "Exists"}] |
+          .nodeSelector = {"node-role.kubernetes.io/control-plane": "true"} |
+          (.containers[] | select(.name == "csi-resizer").args) += ["--timeout=120s"]
+        ) |
+        with(select(.kind == "DaemonSet" and .metadata.name == "ovirt-csi-node-plugin-{{ k3s.ovirt_csi.cluster }}").spec.template.spec;
+          .tolerations = [{"operator": "Exists"}] |
+          .nodeSelector = {"custom-node-env": "ovirt-{{ k3s.ovirt_csi.cluster }}"}
+        )
+      '
+  changed_when: false
+  when:
+    - k3s.ovirt_csi.state == 'present'
+
+- name: Info about update OvirtCSI
+  ansible.builtin.debug:
+    msg: "Warning! When update, can take a while"
+
+- name: "Ensure OVIRT CSI is {{ k3s.ovirt_csi.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.ovirt_csi.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: "ovirt-csi-{{ k3s.ovirt_csi.cluster }}"
+    chart_ref: "{{ lookup('ansible.builtin.env', 'HELM_LOCAL_CHARTS') | default('/tmp/helm_local_charts', true) }}/ovirt-csi-driver-{{ deploy_profile.ovirt_csi_chart_version }}.tgz"
+    release_namespace: "ovirt-csi-system"
+    create_namespace: false
+    wait: true
+    timeout: "10m"
+    post_renderer: >-
+      {{
+        'ovirtcsi-post-renderer-' ~ k3s.ovirt_csi.cluster if (helm_version == 4) else
+        '/tmp/ovirt-csi-post-renderer-' ~ k3s.ovirt_csi.cluster ~ '.sh' if (helm_version == 3) else
+        omit
+      }}
+    values:
+      probes:
+        livenessProbe:
+          periodSeconds: 30
+          timeoutSeconds: 5
+      ovirt:
+        caProvided: "{{ true if (k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['ca'] is defined and k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['ca'] != false) else false }}"
+        insecure: "{{ k3s.ovirt.clusters[k3s.ovirt_csi.cluster]['insecure'] }}"
+        secretName: "ovirt-csi-creds-{{ k3s.ovirt_csi.cluster }}"
+        caConfigMapName: "ovirt-csi-ca-{{ k3s.ovirt_csi.cluster }}.crt"
+      csiController:
+        ovirtController:
+          name: "ovirt-csi-controller-plugin-{{ k3s.ovirt_csi.cluster }}"
+          imagePullPolicy: IfNotPresent
+      csiNode:
+        ovirtNode:
+          name: "ovirt-csi-node-plugin-{{ k3s.ovirt_csi.cluster }}"
+          imagePullPolicy: IfNotPresent
+      driver:
+        name: "csi.ovirt.org"
+
+
+
+# PR to official project but at now not supported so we add 120s timeout via postrenderer
+#          csiController:
+#            csiAttacher:
+#              extraArgs:
+#                timeout: "30s"  #Default is 15s on hdd can be too low
+#            csiProvisioner:
+#              extraArgs:
+#                timeout: "30s"  #Default is 15s on hdd can be too low
+#            csiResizer:
+#              extraArgs:
+#                timeout: "120s"  #Default is 10s on hdd it's too low
+#            csiNode:
+#              csiDriverRegistrar:
+#              extraArgs:
+#                timeout: "2s"  #Default is 1s
+
+

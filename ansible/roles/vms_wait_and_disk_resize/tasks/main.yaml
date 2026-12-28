@@ -1,0 +1,25 @@
+---
+
+- name: Wait for cloud-init and check SSH access
+  ansible.builtin.import_tasks: cloudinit.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] not in ['absent', 'stopped']
+
+- name: Deploy nfs server dedicated disk
+  ansible.builtin.import_tasks: fs_nfs_dedicated_disk.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] not in ['absent', 'stopped']
+    - k3s['vms'][inventory_hostname]['k3s']['role'] == 'nfs'
+    - k3s['vms'][inventory_hostname]['k3s']['nfs_on_dedicated_disk'] | default(true) | bool
+
+
+- name: Resize filesystem script and service
+  ansible.builtin.import_tasks: fs_resize_deploy.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] not in ['absent', 'stopped']
+
+- name: Filesystem resize oneline invoke by ansible on running VMs
+  ansible.builtin.include_tasks: fs_resize_online.yaml
+  when:
+    - k3s['vms'][inventory_hostname]['infra']['state'] not in ['absent', 'stopped']
+

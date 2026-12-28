@@ -1,0 +1,199 @@
+---
+
+# We always install crds, and leave it on cluster for idempotency
+- name: "Install GatewayApi CRDs"
+  kubernetes.core.k8s:
+    state: present
+    apply: true
+    server_side_apply:
+      field_manager: ansible-gateway-api
+    kubeconfig: "{{ kubeconfig_path }}"
+    src: "{{ deploy_profile.gateway_api_crds_url }}"
+    wait: true
+  register: gateway_api_result
+  when:
+    - deploy_profile.gateway_api_deploy_custom_crds | default(false)
+
+- name: "Wait for GatewayApi deploy"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ kubeconfig_path }}"
+    api_version: gateway.networking.k8s.io/v1
+    kind: "{{ item }}"
+  loop:
+    - GatewayClass
+    - Gateway
+    - HTTPRoute
+    - GRPCRoute
+  register: gateway_api
+  retries: 30
+  delay: 2
+  until: gateway_api is not failed
+  when:
+    - k3s.traefik.state == 'present'
+    - deploy_profile.gateway_api_deploy_custom_crds | default(false)
+
+# Changed for oci versions
+# - name: "Ensure Traefik Helm Repo is {{ k3s.traefik.state }}"
+#   kubernetes.core.helm_repository:
+#     state: "{{ k3s.traefik.state }}"
+#     name: traefik
+#     repo_url: "https://traefik.github.io/charts"
+
+
+- name: "Prepare post-renderer plugin for Helm v4"
+  block:
+    - name: "Create directory for Helm v4 plugin using host ENV variable"
+      ansible.builtin.file:
+        path: "{{ lookup('env', 'HELM_PLUGINS') }}/traefik-post-renderer"
+        state: directory
+        mode: '0755'
+      changed_when: false
+
+    - name: "Create Helm v4 plugin definition (plugin.yaml)"
+      ansible.builtin.copy:
+        dest: "{{ lookup('env', 'HELM_PLUGINS') }}/traefik-post-renderer/plugin.yaml"
+        content: |
+          apiVersion: v1
+          type: postrenderer/v1
+          name: traefik-post-renderer
+          version: 0.1.0
+          runtime: subprocess
+          runtimeConfig:
+            platformCommand:
+              - command: /tmp/traefik-post-renderer.sh
+        mode: '0644'
+      changed_when: false
+  when:
+    - k3s.settings.workload_lb == 'kubevip'
+    - helm_version == 4
+    - k3s.traefik.state == 'present'
+
+- name: "Create Traefik manifests post-renderer"
+  ansible.builtin.copy:
+    dest: "/tmp/traefik-post-renderer.sh"
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      cat <&0 | yq -oy '
+        (select(.kind == "Service" and .metadata.name == "traefik").spec) |= (
+          .loadBalancerClass = "kube-vip.io/kube-vip-class"
+        )
+      '
+  changed_when: false
+  when:
+    - k3s.settings.workload_lb == 'kubevip'
+    - k3s.traefik.state == 'present'
+
+
+- name: Set Workload VIP IP
+  ansible.builtin.set_fact:
+    k3s_workload_ip: "{{ ipam_addresses['workload-' ~ k3s.settings.cluster_name]['ip'] if ipam_addresses['workload-' ~ k3s.settings.cluster_name] is defined else k3s.settings.workload_vip }}"
+
+
+- name: "Ensure Traefik as Gateway is {{ k3s.traefik.state }}"
+  kubernetes.core.helm:
+    state: "{{ k3s.traefik.state }}"
+    kubeconfig: "{{ kubeconfig_path }}"
+    name: traefik
+    # Changed for OCI repo
+    #chart_ref: traefik/traefik
+    #chart_version: "v{{ deploy_profile.traefik_chart_version }}"
+    chart_ref: oci://ghcr.io/traefik/helm/traefik
+    chart_version: "{{ deploy_profile.traefik_chart_version }}"
+    release_namespace: gateway-system
+    create_namespace: true
+    wait: true
+    timeout: "5m"
+    post_renderer: >-
+      {{
+        'traefik-post-renderer' if (helm_version == 4 and k3s.settings.workload_lb == 'kubevip') else
+        '/tmp/traefik-post-renderer.sh' if (helm_version == 3 and k3s.settings.workload_lb == 'kubevip') else
+        omit
+      }}
+    values:
+      global:
+        checkNewVersion: false
+        sendAnonymousUsage: false
+
+      providers:
+        kubernetesGateway:
+          enabled: true
+      accessLog:
+        enabled: true
+        format: json
+      deployment:
+        kind: DaemonSet
+      nodeSelector:
+        custom-role: worker
+      service:
+        enabled: true
+        spec:
+          type: LoadBalancer
+          externalTrafficPolicy: Local
+          allocateLoadBalancerNodePorts: false
+        annotations: >-
+          {{
+            {} if k3s.settings.workload_lb != 'kubevip'
+            else { 'kube-vip.io/loadbalancerIPs': k3s_workload_ip }
+          }}
+
+      gateway:
+        enabled: false
+
+      api:
+        dashboard: "{{ (k3s.traefik.dashboard.state | default('absent') == 'present') | ternary(true, false) }}"
+        insecure: false
+
+      ingressRoute:
+        dashboard:
+          enabled: false
+
+      ports:
+        web:
+          port: 8000
+          exposedPort: 80
+          expose:
+            default: true
+        websecure:
+          port: 8443
+          exposedPort: 443
+          expose:
+            default: true
+
+
+
+
+- name: "Ensure Deploy Traefik Dashboard HTTPRoute is {{ traefik_dashboard_desired_state }}"
+  kubernetes.core.k8s:
+    state: "{{ traefik_dashboard_desired_state }}"
+    apply: true
+    server_side_apply:
+      field_manager: ansible-gateway-api
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: traefik-dashboard
+        namespace: gateway-system
+      spec:
+        parentRefs:
+          - name: "gateway-shared"
+            namespace: gateway-system
+        rules:
+          - matches:
+              - path:
+                  type: PathPrefix
+                  value: "{{ k3s.traefik.dashboard.prefix | default('/dashboard') }}"
+              - path:
+                  type: PathPrefix
+                  value: /api
+            backendRefs:
+              - group: traefik.io
+                kind: TraefikService
+                name: api@internal
+                port: 8080
+  vars:
+    traefik_dashboard_desired_state: "{{ 'present' if k3s.traefik.state == 'present' and (k3s.traefik.dashboard.state | default('absent') == 'present') else 'absent' }}"
+
+

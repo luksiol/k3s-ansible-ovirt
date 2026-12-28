@@ -1,0 +1,20 @@
+---
+
+- name: UpgradePlans Undeploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - upgrade_plans.yaml
+    - namespace.yaml
+  when:
+    - k3s.upgrade_plans.state == 'absent'
+
+
+
+- name: UpgradePlans Deploy
+  ansible.builtin.include_tasks: "{{ item }}"
+  loop:
+    - namespace.yaml
+    - upgrade_plans.yaml
+  when:
+    - k3s.upgrade_plans.state == 'present'
+
