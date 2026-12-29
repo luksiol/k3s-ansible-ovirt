@@ -188,7 +188,7 @@ All components versions are in separate yaml config in *profiles* directory. Ima
 [Example profile](docs/Profiles.md#example-profile)
 
 ### Deploy
-**1. Clone repo or copy folder example_deploy:** *(prepared two folders, example_deploy/minimal and example_deploy/full)*
+**1. Clone repo or copy folder example_deploy/<example>:**
 ```
 git clone https://github.com/luksiol/k3s-ansible-ovirt.git
 cd example_deploys/minimal-cluster-ovirt or other
